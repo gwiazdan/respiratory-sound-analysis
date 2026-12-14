@@ -17,11 +17,13 @@ src/respiratory_sound_analysis.egg-info
 data/
 models/
 notebooks/.cache
+reports/figures/
 
 # ==========================================
 # Editors
 # ==========================================
 
 .vscode/
+thesis/build/
 *.swp
 2

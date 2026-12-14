@@ -60,6 +60,7 @@ dev = [
 [tool.ruff]
 target-version = "py312"
 line-length = 100
+extend-exclude = ["src/classification/beats_model"]  # vendored BEATs code (MIT)
 
 [tool.ruff.lint]
 select = [
@@ -121,3 +122,7 @@ module = [
     "seaborn.*",
 ]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["src.classification.beats_model.*"]  # vendored BEATs code (MIT)
+ignore_errors = true

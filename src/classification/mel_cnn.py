@@ -4,7 +4,8 @@ The classifier answers "does this recording contain crackles / wheezes?" from th
 recording. A CNN turns the log-mel spectrogram into per-frame embeddings and attention
 pooling over time aggregates them into one prediction per class, so a short event (a wheeze
 of half a second, a few crackles) can decide the result instead of being averaged out as in
-whole-recording feature statistics.
+whole-recording feature statistics. Optionally a bidirectional LSTM/GRU between the CNN and
+the pooling turns the model into a CRNN (``MelCNNConfig.rnn``).
 
 Recordings are read from folders written by
 :func:`src.denoising.inference.save_processed_audio` (4 kHz, original or denoised), so
@@ -144,6 +145,10 @@ class MelCNNConfig:
     freq_mask: int = 8  # SpecAugment (training only)
     time_mask: int = 40
     n_time_masks: int = 2
+    # recurrent layer between the CNN and the pooling (CRNN): "lstm", "gru" or None (mel-CNN)
+    rnn: str | None = None
+    rnn_hidden: int = 128  # per direction; the layer is bidirectional
+    rnn_layers: int = 1
 
 
 def _conv_block(c_in: int, c_out: int, pool: tuple[int, int] | None) -> nn.Sequential:
@@ -165,6 +170,11 @@ class MelCNN(nn.Module):
 
     Each spectrogram is standardised over its own valid frames (removes gain differences
     between stethoscopes); padding never influences the result.
+
+    With ``config.rnn`` set the model is a CRNN: a bidirectional LSTM/GRU reads the CNN frame
+    vectors (one per 80 ms) before the pooling, so each frame vector also carries the context
+    of the whole recording (e.g. the breathing phase it falls in). Padded frames are excluded
+    with packed sequences.
     """
 
     def __init__(self, config: MelCNNConfig | None = None) -> None:
@@ -190,6 +200,20 @@ class MelCNN(nn.Module):
         self.cnn = nn.Sequential(*blocks)
         self.time_reduction = 2 ** (len(config.channels) - 1)
         self.dropout = nn.Dropout(config.dropout)
+        self.rnn: nn.LSTM | nn.GRU | None = None
+        if config.rnn is not None:
+            rnn_types = {"lstm": nn.LSTM, "gru": nn.GRU}
+            if config.rnn not in rnn_types:
+                raise ValueError(f"rnn must be one of {sorted(rnn_types)} or None.")
+            self.rnn = rnn_types[config.rnn](
+                c_in,
+                config.rnn_hidden,
+                num_layers=config.rnn_layers,
+                batch_first=True,
+                bidirectional=True,
+                dropout=config.dropout if config.rnn_layers > 1 else 0.0,
+            )
+            c_in = 2 * config.rnn_hidden
         self.attention = nn.Conv1d(c_in, config.n_classes, 1)
         self.classifier = nn.Conv1d(c_in, config.n_classes, 1)
 
@@ -221,10 +245,27 @@ class MelCNN(nn.Module):
         frames = x.shape[-1]
         valid = (mask.sum(dim=1) // self.time_reduction).clamp(1, frames)
         reduced_mask = torch.arange(frames, device=x.device)[None, :] < valid[:, None]
+        if self.rnn is not None:
+            x = self.dropout(self._recurrent(self.rnn, x, valid))
         attention = self.attention(x).float().masked_fill(~reduced_mask[:, None, :], -1e4)
         weights = torch.softmax(attention, dim=-1)
         logits: torch.Tensor = (weights * self.classifier(x).float()).sum(dim=-1)
         return logits
+
+    @staticmethod
+    def _recurrent(rnn: nn.LSTM | nn.GRU, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        """Bidirectional RNN over the valid frames of ``x`` ``(batch, channels, frames)``."""
+        frames = x.shape[-1]
+        # the RNN runs in float32: cuDNN RNNs do not support bfloat16 autocast
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            packed = nn.utils.rnn.pack_padded_sequence(
+                x.float().transpose(1, 2), valid.cpu(), batch_first=True, enforce_sorted=False
+            )
+            output, _ = rnn(packed)
+            padded, _ = nn.utils.rnn.pad_packed_sequence(
+                output, batch_first=True, total_length=frames
+            )
+        return padded.transpose(1, 2)
 
 
 # --------------------------------------------------------------------------- #

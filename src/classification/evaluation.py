@@ -1,4 +1,4 @@
-"""Evaluation shared by the classification notebooks (07-12).
+"""Evaluation shared by the classification notebooks (07-13).
 
 Every model is trained with several seeds; a *run* is the probabilities of one seed on the
 validation and test recordings (``predictions.npz``), stored next to its training history.

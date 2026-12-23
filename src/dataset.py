@@ -23,13 +23,17 @@ def _aggregate_recordings(dataframe: pd.DataFrame) -> pd.DataFrame:
         if column in dataframe.columns
     ]
 
+    prepared = dataframe.copy()
+    for column in anomaly_columns:
+        prepared[column] = prepared[column].astype("boolean")
+
     first_columns = [
         column
-        for column in dataframe.columns
+        for column in prepared.columns
         if column not in {recording_key, "start", "end", *anomaly_columns}
     ]
     aggregated = (
-        dataframe.groupby(recording_key, sort=False, as_index=False)
+        prepared.groupby(recording_key, sort=False, as_index=False)
         .agg(
             {
                 **dict.fromkeys(first_columns, "first"),
@@ -39,15 +43,15 @@ def _aggregate_recordings(dataframe: pd.DataFrame) -> pd.DataFrame:
         .reset_index(drop=True)
     )
 
-    if "start" in dataframe.columns:
-        starts = dataframe.groupby(recording_key, sort=False)["start"].first()
+    if "start" in prepared.columns:
+        starts = prepared.groupby(recording_key, sort=False)["start"].first()
         aggregated["start"] = aggregated[recording_key].map(starts)
-    if "end" in dataframe.columns:
-        ends = dataframe.groupby(recording_key, sort=False)["end"].max()
+    if "end" in prepared.columns:
+        ends = prepared.groupby(recording_key, sort=False)["end"].max()
         aggregated["end"] = aggregated[recording_key].map(ends)
 
     for column in anomaly_columns:
-        aggregated[column] = aggregated[column].fillna(False).astype(bool)
+        aggregated[column] = aggregated[column].astype("boolean")
 
     return cast(pd.DataFrame, aggregated)
 
@@ -124,7 +128,7 @@ class SPRSoundDataset(Dataset):
             self.df = df_encoded
 
     def _unify(self) -> pd.DataFrame:
-        dataframe = self._get_dataframe()
+        dataframe = self._get_dataframe().copy()
         # Keep both wheeze and crackle labels available for the common schema.
         for column in ("fine crackle", "coarse crackle", "wheeze+crackle", "wheeze", "stridor"):
             if column not in dataframe:
@@ -215,7 +219,10 @@ class ICBHIDataset(Dataset):
             self.df = df
 
     def _unify(self) -> pd.DataFrame:
-        return _aggregate_recordings(self._get_dataframe())
+        dataframe = _aggregate_recordings(self._get_dataframe())
+        # Rhonchi is not annotated in ICBHI 2017; preserve structural missingness (NA != False).
+        dataframe["rhonchi"] = pd.Series(pd.NA, index=dataframe.index, dtype="boolean")
+        return dataframe
 
     def get_train_test(
         self, split: float = 0.7, random_state: int = 42
@@ -388,8 +395,11 @@ class HFLungSoundDataset(Dataset):
     def _unify(self) -> pd.DataFrame:
         dataframe = self._get_dataframe()
         dataframe = _aggregate_recordings(dataframe)
-        dataframe["crackles"] = dataframe[["crackles"]].any(axis=1)
-        dataframe["wheezes"] = dataframe[["wheezes", "stridor"]].any(axis=1)
+        dataframe["crackles"] = dataframe["crackles"].astype("boolean")
+        dataframe["wheezes"] = (
+            dataframe["wheezes"].astype("boolean") | dataframe["stridor"].astype("boolean")
+        ).astype("boolean")
+        dataframe["rhonchi"] = dataframe["rhonchi"].astype("boolean")
         columns = [
             "start",
             "end",

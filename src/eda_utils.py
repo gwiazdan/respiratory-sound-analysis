@@ -673,36 +673,48 @@ def target_classification_profile(
     label_names: dict[str, str] | None = None,
     structurally_missing_cols: list[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Summarize binary (any_anomaly) and multi-label target balance, Wilson 95% CI, pos_weight, and co-occurrence."""
+    """Summarize binary (any_anomaly) and multi-label target balance, Wilson 95% CI, pos_weight, and co-occurrence.
+
+    Supports nullable boolean / float columns with structural missing values (``pd.NA`` / ``NaN``):
+    prevalence, Wilson 95% CI, ``pos_weight``, and pairwise co-occurrence are computed strictly over
+    annotated (non-null) observations so unannotated labels are never treated as ``0``.
+    """
     names = label_names or {}
     n_total = len(df)
-    bin_mat = df[label_cols].astype(int)
-    active_count = bin_mat.sum(axis=1)
+    bool_mat = df[label_cols].astype("boolean")
+    observed_mat = bool_mat.fillna(False).astype(int)
+    active_count = observed_mat.sum(axis=1)
     any_anom = (active_count > 0).astype(int)
     multi_anom = (active_count >= 2).astype(int)
 
     rows: list[dict[str, Any]] = []
 
-    def _add_row(task: str, label: str, k_pos: int) -> None:
-        pct = (k_pos / n_total * 100.0) if n_total > 0 else 0.0
-        lo, hi = wilson_ci(k_pos, n_total)
-        pos_w = round((n_total - k_pos) / k_pos, 2) if k_pos > 0 else float("inf")
+    def _add_row(task: str, label: str, k_pos: int, n_denom: int) -> None:
+        pct = (k_pos / n_denom * 100.0) if n_denom > 0 else 0.0
+        lo, hi = wilson_ci(k_pos, n_denom)
+        pos_w = round((n_denom - k_pos) / k_pos, 2) if k_pos > 0 else float("inf")
         rows.append(
             {
                 "Poziom": level_name,
                 "Zadanie": task,
                 "Etykieta / Metryka": label,
                 "Pozytywne (k)": k_pos,
-                "Razem (n)": n_total,
+                "Razem (n)": n_denom,
                 "Udział (%)": round(pct, 2),
                 "95% CI Wilsona (%)": f"[{lo * 100:.2f}%, {hi * 100:.2f}%]",
                 "pos_weight (neg/pos)": pos_w,
             }
         )
 
-    _add_row("Binarne", "Any anomaly (Normal vs Abnormal)", int(any_anom.sum()))
+    _add_row("Binarne", "Any anomaly (Normal vs Abnormal)", int(any_anom.sum()), n_total)
     for col in label_cols:
-        _add_row("Multi-label", names.get(col, col), int(bin_mat[col].sum()))
+        valid = bool_mat[col].dropna()
+        n_valid = len(valid)
+        n_missing = n_total - n_valid
+        label = names.get(col, col)
+        if n_missing > 0:
+            label = f"{label} (zaadnotowane; NA={n_missing:,})".replace(",", " ")
+        _add_row("Multi-label", label, int(valid.astype(int).sum()), n_valid)
 
     rows.extend(
         {
@@ -718,7 +730,7 @@ def target_classification_profile(
         for miss_col in structurally_missing_cols or []
     )
 
-    _add_row("Multi-label", "Współwystępowanie (≥ 2 etykiety)", int(multi_anom.sum()))
+    _add_row("Multi-label", "Współwystępowanie (≥ 2 etykiety)", int(multi_anom.sum()), n_total)
     label_cardinality = float(active_count.mean()) if n_total > 0 else 0.0
     label_density = label_cardinality / len(label_cols) if label_cols else 0.0
     rows.append(
@@ -738,14 +750,16 @@ def target_classification_profile(
     for i in range(len(label_cols)):
         for j in range(i + 1, len(label_cols)):
             c1, c2 = label_cols[i], label_cols[j]
-            v1 = bin_mat[c1].to_numpy(dtype=int)
-            v2 = bin_mat[c2].to_numpy(dtype=int)
+            valid_pair = bool_mat[[c1, c2]].dropna()
+            n_pair = len(valid_pair)
+            v1 = valid_pair[c1].to_numpy(dtype=int)
+            v2 = valid_pair[c2].to_numpy(dtype=int)
             both = int(np.sum((v1 == 1) & (v2 == 1)))
             union = int(np.sum((v1 == 1) | (v2 == 1)))
             jaccard = both / union if union > 0 else 0.0
             phi = (
                 float(np.corrcoef(v1, v2)[0, 1])
-                if np.std(v1) > 0 and np.std(v2) > 0
+                if n_pair > 0 and np.std(v1) > 0 and np.std(v2) > 0
                 else float("nan")
             )
             co_rows.append(
@@ -753,7 +767,7 @@ def target_classification_profile(
                     "Poziom": level_name,
                     "Para etykiet": f"{names.get(c1, c1)} \u00d7 {names.get(c2, c2)}",
                     "Współwystąpienia (k)": both,
-                    "Udział (%)": round(both / n_total * 100.0, 2) if n_total > 0 else 0.0,
+                    "Udział (%)": round(both / n_pair * 100.0, 2) if n_pair > 0 else 0.0,
                     "Jaccard": round(jaccard, 4),
                     "Korelacja φ": round(phi, 4) if not np.isnan(phi) else float("nan"),
                 }

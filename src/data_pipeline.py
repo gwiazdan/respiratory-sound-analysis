@@ -211,7 +211,8 @@ class MultiDatasetPipelineBuilder:
     """Build train/test dataframes from multiple dataset sources."""
 
     FEATURE_SAMPLE_RATE = 4000
-    _FEATURE_EXTRACTION_VERSION = 3
+    _SCHEMA_VERSION = 2
+    _FEATURE_EXTRACTION_VERSION = 4
     _MANIFEST_NAME = "manifest.json"
     _ALL_DATASET_NAME = "all.parquet"
     _FEATURE_DATASET_NAME = "all_features.parquet"
@@ -516,33 +517,37 @@ class MultiDatasetPipelineBuilder:
 
     @staticmethod
     def _group_recordings(dataframe: pd.DataFrame) -> pd.DataFrame:
-        """Return one data row per recording, preserving recording metadata."""
+        """Return one data row per recording, preserving recording metadata and nullable labels."""
         if dataframe.empty or "wav_path" not in dataframe.columns:
             return dataframe.copy()
 
         anomaly_columns = [
             column
-            for column in ("crackles", "wheezes", "rhonchi", "stridor")
+            for column in ("crackles", "wheezes", "rhonchi", "stridor", "das", "cas")
             if column in dataframe.columns
         ]
+        prepared = dataframe.copy()
+        for column in anomaly_columns:
+            prepared[column] = prepared[column].astype("boolean")
+
         constant_columns = [
             column
-            for column in dataframe.columns
+            for column in prepared.columns
             if column not in {"wav_path", "start", "end", *anomaly_columns}
         ]
         aggregation = {
             **dict.fromkeys(constant_columns, "first"),
             **dict.fromkeys(anomaly_columns, "max"),
         }
-        recordings = dataframe.groupby("wav_path", sort=False, as_index=False).agg(aggregation)
-        if "start" in dataframe.columns:
-            starts = dataframe.groupby("wav_path", sort=False)["start"].first()
+        recordings = prepared.groupby("wav_path", sort=False, as_index=False).agg(aggregation)
+        if "start" in prepared.columns:
+            starts = prepared.groupby("wav_path", sort=False)["start"].first()
             recordings["start"] = recordings["wav_path"].map(starts)
-        if "end" in dataframe.columns:
-            ends = dataframe.groupby("wav_path", sort=False)["end"].max()
+        if "end" in prepared.columns:
+            ends = prepared.groupby("wav_path", sort=False)["end"].max()
             recordings["end"] = recordings["wav_path"].map(ends)
         for column in anomaly_columns:
-            recordings[column] = recordings[column].fillna(False).astype(bool)
+            recordings[column] = recordings[column].astype("boolean")
         return cast(pd.DataFrame, recordings.reset_index(drop=True))
 
     def _extract_features(
@@ -586,6 +591,7 @@ class MultiDatasetPipelineBuilder:
         return self._hash_state(
             {
                 "builder": self._builder_state(),
+                "schema_version": self._SCHEMA_VERSION,
                 "split": split,
                 "random_state": random_state,
             }
@@ -912,53 +918,148 @@ class MultiDatasetPipelineBuilder:
     @classmethod
     def _merge_frames(cls, frames: list[pd.DataFrame]) -> pd.DataFrame:
         merged = pd.concat(frames, ignore_index=True)
-        if "rhonchi" in merged.columns:
-            merged["rhonchi"] = merged["rhonchi"].fillna(False).astype(int)
+        for column in ("crackles", "wheezes", "rhonchi", "stridor"):
+            if column in merged.columns:
+                merged[column] = merged[column].astype("boolean")
+
+        # Adventitious sound taxonomy (Bohadana et al., NEJM 2014):
+        # DAS (discontinuous): crackles
+        # CAS (continuous): wheezes (incl. stridor) OR rhonchi, using Kleene 3-valued logic
+        # so unannotated rhonchi (NA) never produces false negatives when wheezes is False.
+        if "crackles" in merged.columns:
+            merged["das"] = merged["crackles"].astype("boolean")
+        if "wheezes" in merged.columns and "rhonchi" in merged.columns:
+            merged["cas"] = (merged["wheezes"] | merged["rhonchi"]).astype("boolean")
+        elif "wheezes" in merged.columns:
+            merged["cas"] = merged["wheezes"].astype("boolean")
+
         columns_to_drop = [column for column in cls._DROP_COLUMNS if column in merged.columns]
         merged = merged.drop(columns=columns_to_drop)
         return cls._group_recordings(merged)
 
 
+EQUIPMENT_UNIFIED_MAP: dict[str, str] = {
+    "trunc": "HF-Type-1",
+    "steth": "Litt3200",
+    "HF-Type-1": "HF-Type-1",
+    "AKGC417L": "AKGC417L",
+    "Meditron": "Meditron",
+    "LittC2SE": "LittC2SE",
+    "Litt3200": "Litt3200",
+    "Yunting": "Yunting",
+}
+
+CHEST_LOCATION_UNIFIED_MAP: dict[str, str] = {
+    # HF_Lung_V1 anatomical points (6 positions; Littmann 3200 has None/missing)
+    "L1": "Ar",  # 2nd ICS, right MCL
+    "L2": "Ar",  # 5th ICS, right MCL
+    "L4": "Pr",  # 10th ICS, right posterior/MAL
+    "L5": "Al",  # 2nd ICS, left MCL
+    "L6": "Al",  # 5th ICS, left MCL
+    "L8": "Pl",  # 10th ICS, left posterior/MAL
+    # SPRSound anatomical points (p1-p4 primary + p5-p8 rare from 2025 edition)
+    "p1": "Pl",
+    "p2": "Ll",
+    "p3": "Pr",
+    "p4": "Lr",
+    "p5": "Other",
+    "p6": "Other",
+    "p7": "Other",
+    "p8": "Other",
+    # ICBHI canonical labels
+    "Tc": "Tc",
+    "Al": "Al",
+    "Ar": "Ar",
+    "Pl": "Pl",
+    "Pr": "Pr",
+    "Ll": "Ll",
+    "Lr": "Lr",
+    "Other": "Other",
+}
+
+
+def _map_preserving_missing(series: pd.Series, mapping: dict[str, str]) -> pd.Series:
+    """Map known codes to unified labels while preserving missing values as NA."""
+    return series.map(lambda value: mapping.get(value, value) if pd.notna(value) else pd.NA)
+
+
 def transform_spr(df: pd.DataFrame) -> pd.DataFrame:
-    """Add the common source marker to an SPRSound dataframe."""
+    """Standardize an SPRSound dataframe into the shared multi-dataset schema."""
     transformed = df.copy()
     transformed["dataset_source"] = "SPRSound"
+    if "recording_equipment" not in transformed.columns:
+        transformed["recording_equipment"] = "Yunting"
+    else:
+        transformed["recording_equipment"] = transformed["recording_equipment"].fillna("Yunting")
+        transformed["recording_equipment"] = _map_preserving_missing(
+            transformed["recording_equipment"], EQUIPMENT_UNIFIED_MAP
+        )
+    if "chest_location" in transformed.columns:
+        transformed["chest_location"] = _map_preserving_missing(
+            transformed["chest_location"], CHEST_LOCATION_UNIFIED_MAP
+        )
     base_columns = [
         "start",
         "end",
         "filename",
         "wav_path",
         "chest_location",
+        "recording_equipment",
         "wheezes",
         "crackles",
+        "rhonchi",
         "dataset_source",
     ]
-    remaining_columns = [column for column in transformed if column not in base_columns]
-    return cast(pd.DataFrame, transformed[base_columns + remaining_columns])
+    present_base = [column for column in base_columns if column in transformed.columns]
+    remaining_columns = [column for column in transformed if column not in present_base]
+    return cast(pd.DataFrame, transformed[present_base + remaining_columns])
 
 
 def transform_icbhi(df: pd.DataFrame) -> pd.DataFrame:
-    """Add the common source marker to an ICBHI dataframe."""
+    """Standardize an ICBHI dataframe while preserving structural NA for rhonchi."""
     transformed = df.copy()
     transformed["dataset_source"] = "ICBHI"
     if "chest_location" not in transformed:
-        transformed["chest_location"] = None
+        transformed["chest_location"] = pd.NA
+    else:
+        transformed["chest_location"] = _map_preserving_missing(
+            transformed["chest_location"], CHEST_LOCATION_UNIFIED_MAP
+        )
+    if "recording_equipment" in transformed.columns:
+        transformed["recording_equipment"] = _map_preserving_missing(
+            transformed["recording_equipment"], EQUIPMENT_UNIFIED_MAP
+        )
+    if "rhonchi" not in transformed.columns:
+        transformed["rhonchi"] = pd.Series(pd.NA, index=transformed.index, dtype="boolean")
+    else:
+        transformed["rhonchi"] = transformed["rhonchi"].astype("boolean")
     return transformed
 
 
 def transform_hf(df: pd.DataFrame) -> pd.DataFrame:
-    """Add the common source marker to an HFLung dataframe."""
+    """Standardize an HFLung dataframe into the shared multi-dataset schema."""
     transformed = df.copy()
     transformed["dataset_source"] = "HFLung"
+    if "recording_equipment" in transformed.columns:
+        transformed["recording_equipment"] = _map_preserving_missing(
+            transformed["recording_equipment"], EQUIPMENT_UNIFIED_MAP
+        )
+    if "chest_location" in transformed.columns:
+        transformed["chest_location"] = _map_preserving_missing(
+            transformed["chest_location"], CHEST_LOCATION_UNIFIED_MAP
+        )
     base_columns = [
         "start",
         "end",
         "filename",
         "wav_path",
         "chest_location",
+        "recording_equipment",
         "wheezes",
         "crackles",
+        "rhonchi",
         "dataset_source",
     ]
-    remaining_columns = [column for column in transformed if column not in base_columns]
-    return cast(pd.DataFrame, transformed[base_columns + remaining_columns])
+    present_base = [column for column in base_columns if column in transformed.columns]
+    remaining_columns = [column for column in transformed if column not in present_base]
+    return cast(pd.DataFrame, transformed[present_base + remaining_columns])

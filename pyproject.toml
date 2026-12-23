@@ -60,7 +60,7 @@ dev = [
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-extend-exclude = ["src/classification/beats_model", "src/classification/atst_model"]  # vendored BEATs / ATST-Frame code (MIT)
+extend-exclude = ["src/classification/beats_model", "src/classification/atst_model", "src/classification/opera_model"]  # vendored BEATs / ATST-Frame / OPERA code (MIT)
 
 [tool.ruff.lint]
 select = [
@@ -124,5 +124,5 @@ module = [
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["src.classification.beats_model.*", "src.classification.atst_model.*"]  # vendored BEATs / ATST-Frame code (MIT)
+module = ["src.classification.beats_model.*", "src.classification.atst_model.*", "src.classification.opera_model.*"]  # vendored BEATs / ATST-Frame / OPERA code (MIT)
 ignore_errors = true

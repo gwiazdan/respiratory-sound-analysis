@@ -26,7 +26,12 @@ import torch
 from scipy.signal import resample_poly
 from tqdm.auto import tqdm
 
-from src.data_pipeline import MultiDatasetPipelineBuilder, _load_feature_audio, processed_audio_path
+from src.data_pipeline import (
+    AudioProcessor,
+    MultiDatasetPipelineBuilder,
+    _load_feature_audio,
+    processed_audio_path,
+)
 from src.denoising.base import DenoisingModel
 
 PIPELINE_SAMPLE_RATE = MultiDatasetPipelineBuilder.FEATURE_SAMPLE_RATE
@@ -46,9 +51,13 @@ def _fit(audio: np.ndarray, length: int) -> np.ndarray:
 @torch.inference_mode()
 def _run(model: DenoisingModel, chunks: list[np.ndarray]) -> list[np.ndarray]:
     device = next(model.parameters()).device
-    batch = torch.from_numpy(np.stack(chunks)).to(device)
-    enhanced = model.enhance(batch).float().cpu().numpy().reshape(len(chunks), -1)
-    return [_fit(row, len(chunk)) for row, chunk in zip(enhanced, chunks, strict=True)]
+    batch = torch.from_numpy(np.stack(chunks)).to(device, non_blocking=True)
+    with torch.autocast(
+        device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"
+    ):
+        enhanced = model.enhance(batch)
+    enhanced_np = enhanced.float().cpu().numpy().reshape(len(chunks), -1)
+    return [_fit(row, len(chunk)) for row, chunk in zip(enhanced_np, chunks, strict=True)]
 
 
 def enhance_signal(
@@ -57,7 +66,7 @@ def enhance_signal(
     sr: int = PIPELINE_SAMPLE_RATE,
     segment_seconds: float | None = 4.0,
     overlap_seconds: float = 0.5,
-    batch_size: int = 16,
+    batch_size: int = 32,
 ) -> np.ndarray:
     """Enhanced copy of ``audio`` (1-D, at ``sr``), with the same length."""
     model.eval()
@@ -102,17 +111,28 @@ def enhance_signal(
     return _fit(_resample(output, model.sample_rate, sr), len(audio)).astype(np.float32)
 
 
+def has_audio_dir(audio_dir: Path, wav_paths: Sequence[str | Path]) -> bool:
+    """Whether ``audio_dir`` exists and contains a cached ``.npy`` for every path."""
+    if not audio_dir.is_dir() or not wav_paths:
+        return False
+    return all(processed_audio_path(path, audio_dir).is_file() for path in wav_paths)
+
+
 def save_processed_audio(
     wav_paths: Sequence[str],
     out_dir: Path,
     process: Callable[[np.ndarray], np.ndarray] | None = None,
     workers: int = 4,
+    audio_preprocessor: AudioProcessor | None = None,
+    source_audio_dir: Path | None = None,
 ) -> list[Path]:
-    """Save every recording at 4 kHz (float16 ``.npy``), optionally processed; returns the
-    file paths in the order of ``wav_paths``. Files that already exist are skipped.
+    """Save every recording at 4 kHz (float16 ``.npy``), optionally preprocessed and denoised.
 
-    Loading runs in ``workers`` threads; ``process`` (e.g. a model on the GPU) runs in the
-    calling thread.
+    Returns the file paths in the order of ``wav_paths``. Existing files are skipped.
+    When ``source_audio_dir`` is given (e.g. an already-built ``raw_pre_...`` cache),
+    matching 4 kHz files are loaded directly instead of re-decoding ``.wav`` and re-running
+    ``audio_preprocessor``. Loading runs in ``workers`` threads; ``process`` (e.g. a
+    denoising model on GPU) runs in the calling thread.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     targets = [processed_audio_path(path, out_dir) for path in wav_paths]
@@ -121,9 +141,15 @@ def save_processed_audio(
         for path, target in zip(wav_paths, targets, strict=True)
         if not target.exists()
     ]
+    if not missing:
+        return targets
 
     def load(item: tuple[str, Path]) -> tuple[Path, np.ndarray]:
-        return item[1], _load_feature_audio(item[0], PIPELINE_SAMPLE_RATE)[0]
+        if source_audio_dir is not None:
+            cached = processed_audio_path(item[0], source_audio_dir)
+            if cached.is_file():
+                return item[1], np.load(cached).astype(np.float32)
+        return item[1], _load_feature_audio(item[0], PIPELINE_SAMPLE_RATE, audio_preprocessor)[0]
 
     with ThreadPoolExecutor(max(1, workers)) as pool:
         loaded: Iterator[tuple[Path, np.ndarray]] = pool.map(load, missing)

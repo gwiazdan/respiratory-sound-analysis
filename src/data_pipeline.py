@@ -198,7 +198,88 @@ def _extract_audio_features(
     for coefficient, values in enumerate(mfcc):
         features[f"mfcc_{coefficient}_mean"] = float(np.mean(values))
         features[f"mfcc_{coefficient}_std"] = float(np.std(values))
+
+    features.update(_extract_transient_and_band_features(audio, sample_rate))
     return features
+
+
+def _extract_transient_and_band_features(
+    audio: np.ndarray,
+    sample_rate: int,
+) -> dict[str, float]:
+    """Extract 20 short-window (32 ms, hop 8 ms at 4 kHz) transient and sub-band features.
+
+    Designed for short explosive impulses (crackles, 5-20 ms) and physiological band
+    separation (rhonchi 80-250 Hz vs wheezes 250-1200 Hz vs fine crackles 600-2000 Hz).
+    """
+    short_n_fft = max(32, min(128, 2 ** int(np.floor(np.log2(max(len(audio), 32))))))
+    short_hop = max(1, short_n_fft // 4)
+
+    if len(audio) >= short_n_fft:
+        frames = librosa.util.frame(audio, frame_length=short_n_fft, hop_length=short_hop)
+        frame_rms = np.sqrt(np.mean(frames**2, axis=0) + 1e-12)
+        frame_peak = np.max(np.abs(frames), axis=0)
+    else:
+        frame_rms = np.array([float(np.sqrt(np.mean(audio**2) + 1e-12))], dtype=np.float32)
+        frame_peak = np.array([float(np.max(np.abs(audio)))], dtype=np.float32)
+    local_cf = frame_peak / (frame_rms + 1e-8)
+    frame_rms_med = float(np.median(frame_rms)) + 1e-8
+
+    if len(audio) >= 3:
+        teo = np.abs(audio[1:-1] ** 2 - audio[:-2] * audio[2:])
+    else:
+        teo = np.zeros(1, dtype=np.float32)
+    teo_med = float(np.median(teo)) + 1e-12
+
+    stft_short = np.abs(
+        librosa.stft(audio, n_fft=short_n_fft, hop_length=short_hop)
+    ).astype(np.float32, copy=False)
+    power_short = stft_short**2
+    freqs = _fft_frequencies(sample_rate, short_n_fft)
+
+    mag_norm = stft_short / (np.sum(stft_short, axis=0, keepdims=True) + 1e-8)
+    if mag_norm.shape[1] > 1:
+        spec_flux = np.sum(np.maximum(np.diff(mag_norm, axis=1), 0.0), axis=0)
+    else:
+        spec_flux = np.zeros(1, dtype=np.float32)
+
+    total_band_power = np.sum(power_short[freqs >= 80.0], axis=0) + 1e-12
+    band_low = np.sum(power_short[(freqs >= 80.0) & (freqs < 250.0)], axis=0) / total_band_power
+    band_mid = np.sum(power_short[(freqs >= 250.0) & (freqs < 600.0)], axis=0) / total_band_power
+    band_hi1 = np.sum(power_short[(freqs >= 600.0) & (freqs < 1200.0)], axis=0) / total_band_power
+    band_hi2 = np.sum(power_short[freqs >= 1200.0], axis=0) / total_band_power
+
+    hf_rms = np.sqrt(np.sum(power_short[freqs >= 300.0], axis=0) + 1e-12)
+    hf_burst = hf_rms / (float(np.median(hf_rms)) + 1e-8)
+
+    zcr_short = librosa.feature.zero_crossing_rate(
+        y=audio,
+        frame_length=short_n_fft,
+        hop_length=short_hop,
+    )[0]
+
+    return {
+        "local_cf_p90": float(np.percentile(local_cf, 90)),
+        "local_cf_p99": float(np.percentile(local_cf, 99)),
+        "local_cf_std": float(np.std(local_cf)),
+        "rms32_p95_med": float(np.percentile(frame_rms, 95) / frame_rms_med),
+        "rms32_p99_med": float(np.percentile(frame_rms, 99) / frame_rms_med),
+        "teo_p99_med": float(np.percentile(teo, 99) / teo_med),
+        "teo_p999_med": float(np.percentile(teo, 99.9) / teo_med),
+        "spec_flux_mean": float(np.mean(spec_flux)),
+        "spec_flux_p95": float(np.percentile(spec_flux, 95)),
+        "spec_flux_p99": float(np.percentile(spec_flux, 99)),
+        "hf_burst_p95": float(np.percentile(hf_burst, 95)),
+        "hf_burst_p99": float(np.percentile(hf_burst, 99)),
+        "zcr32_p95": float(np.percentile(zcr_short, 95)),
+        "zcr32_std": float(np.std(zcr_short)),
+        "band_80_250_mean": float(np.mean(band_low)),
+        "band_250_600_mean": float(np.mean(band_mid)),
+        "band_600_1200_mean": float(np.mean(band_hi1)),
+        "band_600_1200_p95": float(np.percentile(band_hi1, 95)),
+        "band_1200_2000_mean": float(np.mean(band_hi2)),
+        "band_1200_2000_p95": float(np.percentile(band_hi2, 95)),
+    }
 
 
 @dataclass(frozen=True)
@@ -212,7 +293,7 @@ class MultiDatasetPipelineBuilder:
 
     FEATURE_SAMPLE_RATE = 4000
     _SCHEMA_VERSION = 2
-    _FEATURE_EXTRACTION_VERSION = 4
+    _FEATURE_EXTRACTION_VERSION = 5
     _MANIFEST_NAME = "manifest.json"
     _ALL_DATASET_NAME = "all.parquet"
     _FEATURE_DATASET_NAME = "all_features.parquet"

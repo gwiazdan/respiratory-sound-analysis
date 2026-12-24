@@ -15,7 +15,7 @@ src/respiratory_sound_analysis.egg-info
 # Data, Models, Cache etc.
 # ==========================================
 data/
-models/
+/models/
 notebooks/.cache
 reports/figures/
 

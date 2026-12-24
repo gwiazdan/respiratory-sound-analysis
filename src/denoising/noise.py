@@ -87,9 +87,20 @@ class SyntheticClinicalNoise:
 
     CATEGORIES = ("friction", "environment", "patient")
 
-    def __init__(self, sample_rate: int = 4000, split: str = "train") -> None:
+    def __init__(
+        self,
+        sample_rate: int = 4000,
+        split: str = "train",
+        min_freq_hz: float = MIN_NOISE_FREQ_HZ,
+    ) -> None:
         self.sr = sample_rate
         self.split = split
+        self.min_freq_hz = float(min_freq_hz)
+        self._sos_hp = (
+            signal.butter(4, self.min_freq_hz, btype="highpass", fs=self.sr, output="sos")
+            if self.min_freq_hz > MIN_NOISE_FREQ_HZ
+            else None
+        )
         # Test noise uses shifted parameter ranges so it is genuinely unseen.
         self.shift = 0.0 if split == "train" else 0.15
 
@@ -170,6 +181,8 @@ class SyntheticClinicalNoise:
             other = self.CATEGORIES[int(rng.integers(0, len(self.CATEGORIES)))]
             extra = getattr(self, f"_{other}")(length, rng)
             noise = noise / (np.std(noise) + 1e-12) + 0.5 * extra / (np.std(extra) + 1e-12)
+        if self._sos_hp is not None:
+            noise = signal.sosfilt(self._sos_hp, noise)
         return np.asarray(noise / (np.std(noise) + 1e-12), dtype=np.float32)
 
 

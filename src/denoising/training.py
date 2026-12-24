@@ -24,6 +24,7 @@ from src.denoising.base import DenoisingModel
 from src.denoising.cmgan import CMGAN, CMGANFrontEnd, Discriminator
 from src.denoising.manner import MANNER
 from src.denoising.wave_u_net import WaveUNet
+from src.runtime import make_adam, make_adamw
 
 Autocast = Callable[[], AbstractContextManager[object]]
 
@@ -51,12 +52,13 @@ class MultiResolutionSTFTLoss(nn.Module):
             (max(16, round(fft * ratio)), max(1, round(hop * ratio)), max(8, round(win * ratio)))
             for fft, hop, win in self._REFERENCE
         ]
+        for index, (_, _, win) in enumerate(self.resolutions):
+            self.register_buffer(f"window_{index}", torch.hann_window(win), persistent=False)
         self.factor_sc = factor_sc
         self.factor_mag = factor_mag
 
     @staticmethod
-    def _magnitude(x: torch.Tensor, fft: int, hop: int, win: int) -> torch.Tensor:
-        window = torch.hann_window(win, device=x.device)
+    def _magnitude(x: torch.Tensor, fft: int, hop: int, win: int, window: torch.Tensor) -> torch.Tensor:
         spectrum = torch.stft(
             x.float(), fft, hop_length=hop, win_length=win, window=window, return_complex=True
         )
@@ -65,9 +67,12 @@ class MultiResolutionSTFTLoss(nn.Module):
     def forward(self, estimate: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         convergence = estimate.new_zeros(())
         magnitude = estimate.new_zeros(())
-        for fft, hop, win in self.resolutions:
-            est = self._magnitude(estimate, fft, hop, win)
-            ref = self._magnitude(target, fft, hop, win)
+        for index, (fft, hop, win) in enumerate(self.resolutions):
+            window = cast(torch.Tensor, getattr(self, f"window_{index}"))
+            if window.device != estimate.device:
+                window = window.to(estimate.device)
+            est = self._magnitude(estimate, fft, hop, win, window)
+            ref = self._magnitude(target, fft, hop, win, window)
             convergence = convergence + torch.linalg.norm(ref - est) / torch.linalg.norm(ref)
             magnitude = magnitude + F.l1_loss(est.log(), ref.log())
         count = len(self.resolutions)
@@ -100,7 +105,9 @@ class TrainingRecipe:
         return F.l1_loss(enhanced, clean), enhanced
 
     def optimizer(self, parameters: Iterable[nn.Parameter], lr: float) -> torch.optim.Optimizer:
-        return torch.optim.Adam(parameters, lr=lr)
+        params = list(parameters)
+        device = params[0].device if params else None
+        return make_adam(params, lr=lr, device=device)
 
     def scheduler(
         self, optimizer: torch.optim.Optimizer, steps_per_epoch: int, epochs: int, lr: float
@@ -203,7 +210,9 @@ class MANNERRecipe(TrainingRecipe):
 
     def optimizer(self, parameters: Iterable[nn.Parameter], lr: float) -> torch.optim.Optimizer:
         # OneCycleLR overrides the initial lr (it starts at max_lr / 25)
-        return torch.optim.Adam(parameters, lr=lr)
+        params = list(parameters)
+        device = params[0].device if params else None
+        return make_adam(params, lr=lr, device=device)
 
     def scheduler(
         self, optimizer: torch.optim.Optimizer, steps_per_epoch: int, epochs: int, lr: float
@@ -283,11 +292,15 @@ class CMGANRecipe(TrainingRecipe):
         self.discriminator_scheduler: torch.optim.lr_scheduler.LRScheduler | None = None
 
     def optimizer(self, parameters: Iterable[nn.Parameter], lr: float) -> torch.optim.Optimizer:
+        params = list(parameters)
+        device = params[0].device if params else None
         if self.discriminator is not None:
-            self.discriminator_optimizer = torch.optim.AdamW(
-                self.discriminator.parameters(), lr=2 * lr
+            d_params = list(self.discriminator.parameters())
+            d_device = d_params[0].device if d_params else device
+            self.discriminator_optimizer = make_adamw(
+                d_params, lr=2 * lr, weight_decay=1e-2, device=d_device
             )
-        return torch.optim.AdamW(parameters, lr=lr)
+        return make_adamw(params, lr=lr, weight_decay=1e-2, device=device)
 
     def scheduler(
         self, optimizer: torch.optim.Optimizer, steps_per_epoch: int, epochs: int, lr: float
@@ -336,18 +349,26 @@ class CMGANRecipe(TrainingRecipe):
             discriminator = self.discriminator.train()
             ones = torch.ones(clean.shape[0], device=clean.device)
             target = self.quality(est_audio.detach(), clean)
-            d_loss = F.mse_loss(discriminator(clean_mag, clean_mag).flatten(), ones)
-            d_loss = d_loss + F.mse_loss(
-                discriminator(clean_mag, est_mag.detach()).flatten(), target
-            )
+            with autocast():
+                d_real = discriminator(clean_mag, clean_mag).flatten()
+                d_fake = discriminator(clean_mag, est_mag.detach()).flatten()
+            d_loss = F.mse_loss(d_real.float(), ones) + F.mse_loss(d_fake.float(), target)
             self.discriminator_optimizer.zero_grad(set_to_none=True)
             d_loss.backward()
             self.discriminator_optimizer.step()
             if self.discriminator_scheduler is not None:
                 self.discriminator_scheduler.step()
-            # the generator's backward also fills the discriminator's .grad; they are
-            # cleared before the next discriminator step
-            adversarial = F.mse_loss(discriminator(clean_mag, est_mag).flatten(), ones)
+            # Freeze discriminator weights during the generator step so backward does not
+            # waste compute writing unused discriminator parameter gradients.
+            for param in discriminator.parameters():
+                param.requires_grad_(False)
+            try:
+                with autocast():
+                    d_gen = discriminator(clean_mag, est_mag).flatten()
+                adversarial = F.mse_loss(d_gen.float(), ones)
+            finally:
+                for param in discriminator.parameters():
+                    param.requires_grad_(True)
             loss = loss + w_gan * adversarial
         return loss, est_audio / scale
 

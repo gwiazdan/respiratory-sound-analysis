@@ -66,12 +66,28 @@ def load_run(directory: Path) -> Run:
     }
 
 
-def load_seeds(directory: Path) -> dict[int, Run]:
-    """All runs ``directory/seed<k>`` that have predictions, by seed."""
+def has_valid_run(directory: Path, n_classes: int = len(TARGETS)) -> bool:
+    """Whether ``directory`` has ``predictions.npz`` matching ``n_classes``."""
+    path = directory / "predictions.npz"
+    if not path.exists():
+        return False
+    with np.load(path) as stored:
+        return all(
+            part in stored and stored[part].ndim == 2 and stored[part].shape[1] == n_classes
+            for part in PARTS
+        )
+
+
+def load_seeds(directory: Path, n_classes: int | None = len(TARGETS)) -> dict[int, Run]:
+    """All runs ``directory/seed<k>`` with predictions matching ``n_classes``, by seed."""
     return {
         int(path.name[4:]): load_run(path)
         for path in sorted(directory.glob("seed*"))
-        if (path / "predictions.npz").exists()
+        if (
+            has_valid_run(path, n_classes)
+            if n_classes is not None
+            else (path / "predictions.npz").exists()
+        )
     }
 
 
@@ -106,27 +122,44 @@ def ensembles(
 # Metrics
 # --------------------------------------------------------------------------- #
 def auc_per_class(y: np.ndarray, p: np.ndarray) -> np.ndarray:
-    return np.array([roc_auc_score(y[:, k], p[:, k]) for k in range(y.shape[1])])
+    aucs: list[float] = []
+    for k in range(y.shape[1]):
+        valid = ~np.isnan(y[:, k])
+        yk = y[valid, k]
+        if len(yk) > 0 and 0 < yk.sum() < len(yk):
+            aucs.append(float(roc_auc_score(yk, p[valid, k])))
+        else:
+            aucs.append(np.nan)
+    return np.array(aucs, dtype=float)
 
 
 def youden_threshold(y: np.ndarray, p: np.ndarray) -> float:
     """Threshold maximising sensitivity + specificity (chosen on the validation set)."""
-    fpr, tpr, thresholds = roc_curve(y, p)
+    valid = ~np.isnan(y)
+    yv = y[valid]
+    if len(yv) == 0 or not (0 < yv.sum() < len(yv)):
+        return 0.5
+    fpr, tpr, thresholds = roc_curve(yv, p[valid])
     return float(thresholds[np.argmax(tpr - fpr)])
 
 
 def binary_metrics(y: np.ndarray, p: np.ndarray, threshold: float) -> dict[str, float]:
-    predicted = p >= threshold
-    positives, negatives = y == 1, y == 0
-    se = predicted[positives].mean() if positives.any() else np.nan
-    sp = (~predicted[negatives]).mean() if negatives.any() else np.nan
-    precision = predicted[positives].sum() / max(predicted.sum(), 1)
+    valid = ~np.isnan(y)
+    if not valid.any():
+        return {"AUC": np.nan, "Se": np.nan, "Sp": np.nan, "ICBHI": np.nan, "F1": np.nan}
+    yv = y[valid]
+    pv = p[valid]
+    predicted = pv >= threshold
+    positives, negatives = yv == 1, yv == 0
+    se = float(predicted[positives].mean()) if positives.any() else np.nan
+    sp = float((~predicted[negatives]).mean()) if negatives.any() else np.nan
+    precision = float(predicted[positives].sum() / max(int(predicted.sum()), 1))
     return {
-        "AUC": roc_auc_score(y, p) if positives.any() and negatives.any() else np.nan,
+        "AUC": float(roc_auc_score(yv, pv)) if positives.any() and negatives.any() else np.nan,
         "Se": se,
         "Sp": sp,
         "ICBHI": (se + sp) / 2,
-        "F1": 2 * precision * se / max(precision + se, 1e-12),
+        "F1": 2 * precision * se / max(precision + se, 1e-12) if not np.isnan(se) else np.nan,
     }
 
 
@@ -246,34 +279,56 @@ class PairedBootstrap:
         """AUC of one model and its 95% bootstrap interval (all in percent)."""
         subset = subset or next(iter(self.subsets))
         y = self.y_test[:, k]
-        pool = np.flatnonzero(self.subsets[subset])
-        aucs = [
-            roc_auc_score(y[idx], p[idx, k])
-            for idx in self.samples[subset]
-            if 0 < y[idx].sum() < len(idx)
-        ]
+        pool = np.flatnonzero(self.subsets[subset] & ~np.isnan(y))
+        if len(pool) == 0 or not (0 < y[pool].sum() < len(pool)):
+            return np.nan, np.nan, np.nan
+        aucs = []
+        for idx in self.samples[subset]:
+            idx_ok = idx[~np.isnan(y[idx])]
+            if len(idx_ok) > 0 and 0 < y[idx_ok].sum() < len(idx_ok):
+                aucs.append(float(roc_auc_score(y[idx_ok], p[idx_ok, k])))
+        if not aucs:
+            return 100 * float(roc_auc_score(y[pool], p[pool, k])), np.nan, np.nan
         low, high = np.percentile(aucs, [2.5, 97.5])
-        return 100 * roc_auc_score(y[pool], p[pool, k]), 100 * low, 100 * high
+        return 100 * float(roc_auc_score(y[pool], p[pool, k])), 100 * float(low), 100 * float(high)
 
     def compare(
         self, p_new: np.ndarray, p_ref: np.ndarray, k: int, subset: str | None = None
     ) -> dict[str, object]:
         subset = subset or next(iter(self.subsets))
         y = self.y_test[:, k]
-        pool = np.flatnonzero(self.subsets[subset])
-        valid = [idx for idx in self.samples[subset] if 0 < y[idx].sum() < len(idx)]
-        diff = np.array(
-            [
-                roc_auc_score(y[idx], p_new[idx, k]) - roc_auc_score(y[idx], p_ref[idx, k])
-                for idx in valid
-            ]
-        )
+        pool = np.flatnonzero(self.subsets[subset] & ~np.isnan(y))
+        if len(pool) == 0 or not (0 < y[pool].sum() < len(pool)):
+            return {
+                "ΔAUC [pp]": np.nan,
+                "95% CI od": np.nan,
+                "95% CI do": np.nan,
+                "istotna": "b.d.",
+            }
+        diff_list = []
+        for idx in self.samples[subset]:
+            idx_ok = idx[~np.isnan(y[idx])]
+            if len(idx_ok) > 0 and 0 < y[idx_ok].sum() < len(idx_ok):
+                diff_list.append(
+                    float(roc_auc_score(y[idx_ok], p_new[idx_ok, k]))
+                    - float(roc_auc_score(y[idx_ok], p_ref[idx_ok, k]))
+                )
+        if not diff_list:
+            return {
+                "ΔAUC [pp]": np.nan,
+                "95% CI od": np.nan,
+                "95% CI do": np.nan,
+                "istotna": "b.d.",
+            }
+        diff = np.array(diff_list)
         low, high = np.percentile(diff, [2.5, 97.5])
         return {
             "ΔAUC [pp]": 100
-            * (roc_auc_score(y[pool], p_new[pool, k]) - roc_auc_score(y[pool], p_ref[pool, k])),
-            "95% CI od": 100 * low,
-            "95% CI do": 100 * high,
+            * float(
+                roc_auc_score(y[pool], p_new[pool, k]) - roc_auc_score(y[pool], p_ref[pool, k])
+            ),
+            "95% CI od": 100 * float(low),
+            "95% CI do": 100 * float(high),
             "istotna": "tak" if low > 0 or high < 0 else "nie",
         }
 
@@ -305,9 +360,15 @@ def tune_fusion(
     )
     best = np.zeros((members, y_val.shape[1]))
     for k in range(y_val.shape[1]):
+        valid = ~np.isnan(y_val[:, k])
+        yk = y_val[valid, k]
+        if len(yk) == 0 or not (0 < yk.sum() < len(yk)):
+            best[:, k] = 1.0 / members
+            continue
         scores = [
             roc_auc_score(
-                y_val[:, k], fuse([p[:, k : k + 1] for p in val_probabilities], w[:, None])[:, 0]
+                yk,
+                fuse([p[valid, k : k + 1] for p in val_probabilities], w[:, None])[:, 0],
             )
             for w in candidates
         ]

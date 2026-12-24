@@ -137,6 +137,18 @@ class Attention(nn.Module):
         self.max_pos_emb = max_pos_emb
         self.rel_pos_emb = nn.Embedding(2 * max_pos_emb + 1, dim_head)
         self.dropout = nn.Dropout(dropout)
+        # Non-persistent index cache so strict=True checkpoint loading stays intact.
+        self._rel_index_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
+
+    def _rel_indices(self, n: int, device: torch.device) -> torch.Tensor:
+        key = (n, device)
+        indices = self._rel_index_cache.get(key)
+        if indices is None:
+            seq = torch.arange(n, device=device)
+            indices = (seq[:, None] - seq[None, :]).clamp(-self.max_pos_emb, self.max_pos_emb)
+            indices = indices + self.max_pos_emb
+            self._rel_index_cache[key] = indices
+        return indices
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         batch, n, _ = x.shape
@@ -145,9 +157,7 @@ class Attention(nn.Module):
         q, k, v = (t.reshape(batch, n, self.heads, -1).transpose(1, 2) for t in (q, k, v))
         dots = torch.einsum("bhid,bhjd->bhij", q, k) * self.scale
 
-        seq = torch.arange(n, device=x.device)
-        dist = (seq[:, None] - seq[None, :]).clamp(-self.max_pos_emb, self.max_pos_emb)
-        rel_pos_emb = self.rel_pos_emb(dist + self.max_pos_emb).to(q)
+        rel_pos_emb = self.rel_pos_emb(self._rel_indices(n, x.device)).to(q)
         dots = dots + torch.einsum("bhnd,nrd->bhnr", q, rel_pos_emb) * self.scale
 
         attn = dots.softmax(dim=-1)
@@ -466,6 +476,14 @@ class CMGANFrontEnd:
     def __init__(self, n_fft: int, hop_length: int) -> None:
         self.n_fft = n_fft
         self.hop_length = hop_length
+        self._windows: dict[torch.device, torch.Tensor] = {}
+
+    def _window(self, device: torch.device) -> torch.Tensor:
+        window = self._windows.get(device)
+        if window is None:
+            window = torch.hamming_window(self.n_fft, device=device)
+            self._windows[device] = window
+        return window
 
     @staticmethod
     def rms_scale(waveform: torch.Tensor) -> torch.Tensor:
@@ -475,28 +493,28 @@ class CMGANFrontEnd:
 
     def spectrum(self, waveform: torch.Tensor) -> torch.Tensor:
         """Compressed spectrum ``(batch, 2, bins, frames)`` of an already scaled waveform."""
-        window = torch.hamming_window(self.n_fft, device=waveform.device)
-        spec = torch.stft(
-            waveform.float(),
-            self.n_fft,
-            self.hop_length,
-            window=window,
-            onesided=True,
-            return_complex=True,
-        )
-        return power_compress(spec)
+        with torch.autocast(device_type=waveform.device.type, enabled=False):
+            spec = torch.stft(
+                waveform.float(),
+                self.n_fft,
+                self.hop_length,
+                window=self._window(waveform.device),
+                onesided=True,
+                return_complex=True,
+            )
+            return power_compress(spec)
 
     def waveform(self, real: torch.Tensor, imag: torch.Tensor, length: int) -> torch.Tensor:
         """Inverse of :meth:`spectrum` for ``(batch, 1, bins, frames)`` real/imag parts."""
-        window = torch.hamming_window(self.n_fft, device=real.device)
-        return torch.istft(
-            power_uncompress(real, imag),
-            self.n_fft,
-            self.hop_length,
-            window=window,
-            onesided=True,
-            length=length,
-        )
+        with torch.autocast(device_type=real.device.type, enabled=False):
+            return torch.istft(
+                power_uncompress(real, imag),
+                self.n_fft,
+                self.hop_length,
+                window=self._window(real.device),
+                onesided=True,
+                length=length,
+            )
 
     def run(
         self,
@@ -541,10 +559,11 @@ class CMGAN(TSCNet, DenoisingModel):
         config = config or CMGANConfig()
         super().__init__(num_channel=config.num_channel, num_features=config.n_fft // 2 + 1)
         self.config = config
+        self._front_end = CMGANFrontEnd(config.n_fft, config.hop_length)
 
     @property
     def front_end(self) -> CMGANFrontEnd:
-        return CMGANFrontEnd(self.config.n_fft, self.config.hop_length)
+        return self._front_end
 
     def enhance(self, noisy: torch.Tensor) -> torch.Tensor:
         length = noisy.shape[-1]

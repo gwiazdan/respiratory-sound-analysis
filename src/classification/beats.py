@@ -10,15 +10,14 @@ differ only in the front end.
 Two ways to use it:
 
 * **frozen** - BEATs only extracts features once and a small head is trained on them, with
-  the shared pipeline of :mod:`src.classification.frozen` (minutes per run),
+  the shared pipeline of :mod:`src.classification.frozen` (seconds per run with VRAM store),
 * **fine-tuned** - BEATs and the head are trained together on 10 s crops
-  (:func:`train_finetune`); hours per run.
+  (:func:`train_finetune`).
 
-Recordings come from the 4 kHz folders of notebook 08 (original or denoised). They are
-upsampled to 16 kHz, so the filterbank bands above 2 kHz stay empty; this is the price of
-reusing an AudioSet model on stethoscope audio. Recordings longer than ``chunk_seconds`` are
-encoded in consecutive chunks (BEATs was pretrained on 10 s clips) and the frame vectors are
-concatenated before pooling.
+Recordings come from the 4 kHz preprocessed folders (original or denoised). They are
+upsampled to 16 kHz via a cached GPU ``torchaudio.transforms.Resample`` module, and the
+Kaldi filterbank is computed in one vectorised GPU pass (exact match to
+``torchaudio.compliance.kaldi.fbank``).
 
 The vendored model code is in :mod:`src.classification.beats_model` (MIT licence).
 """
@@ -28,16 +27,17 @@ from __future__ import annotations
 import hashlib
 import urllib.request
 import warnings
-from collections.abc import Sequence
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import torch
 import torchaudio
 import torchaudio.compliance.kaldi as ta_kaldi
 from torch import nn
+from torch.nn import functional as nn_functional
 
 from src.classification.beats_model import BEATs, BEATsConfig
 from src.classification.frozen import (
@@ -47,6 +47,9 @@ from src.classification.frozen import (
     HeadResult,
     HeadTrainConfig,
     PoolingHead,
+    SequenceSource,
+    VRAMBatchLoader,
+    VRAMSequenceStore,
     embed_recordings,
     fit,
     frame_mask,
@@ -56,9 +59,14 @@ from src.classification.frozen import (
     weighted_bce,
 )
 from src.classification.mel_cnn import SAMPLE_RATE
+from src.runtime import configure_torch_gpu, make_adamw, maybe_compile, unwrap_compiled
 
 FRAME_SECONDS = 0.16  # one transformer time step: 16 filterbank frames of 10 ms
 FBANK_MEAN, FBANK_STD = 15.41663, 6.55582  # BEATs' AudioSet normalisation
+_KALDI_FRAME_LEN = 400  # 25 ms at 16 kHz
+_KALDI_FRAME_SHIFT = 160  # 10 ms at 16 kHz
+_KALDI_PADDED_FFT = 512
+_KALDI_PREEMPH = 0.97
 
 # BEATs iter3+ pretrained (self-supervised) on AudioSet-2M, not fine-tuned on AudioSet labels.
 # The official link (OneDrive, github.com/microsoft/unilm/tree/master/beats) cannot be
@@ -111,8 +119,6 @@ def load_beats(directory: Path) -> BEATs:
 # --------------------------------------------------------------------------- #
 # Model
 # --------------------------------------------------------------------------- #
-
-
 class BeatsEncoder(nn.Module):
     """16 kHz waveform -> one 768-d vector per 160 ms and the mask of valid steps."""
 
@@ -127,23 +133,41 @@ class BeatsEncoder(nn.Module):
         self.dim = beats.cfg.encoder_embed_dim
         self.patch = beats.input_patch_size
 
+        # Precompute exact Kaldi Povey window and 128-band Mel filterbank once on device.
+        povey_window = torch.hann_window(_KALDI_FRAME_LEN, periodic=False).pow(0.85)
+        mel_energies, _ = ta_kaldi.get_mel_banks(
+            num_bins=128,
+            window_length_padded=_KALDI_PADDED_FFT,
+            sample_freq=float(ENCODER_SAMPLE_RATE),
+            low_freq=20.0,
+            high_freq=0.0,
+            vtln_low=100.0,
+            vtln_high=-500.0,
+            vtln_warp_factor=1.0,
+        )
+        mel_fb = nn_functional.pad(mel_energies, (0, 1), mode="constant", value=0.0).T.contiguous()
+        self.register_buffer("_kaldi_window", povey_window, persistent=False)
+        self.register_buffer("_kaldi_mel_fb", mel_fb, persistent=False)
+
     def filterbank(
         self, audio: torch.Tensor, lengths: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Normalised Kaldi filterbank ``(batch, frames, 128)`` and valid frames per row."""
+        """Vectorised Kaldi filterbank ``(batch, frames, 128)`` and valid frames per row."""
         with torch.autocast(device_type=audio.device.type, enabled=False):
-            banks = [
-                ta_kaldi.fbank(
-                    waveform[None].float() * 2**15,
-                    num_mel_bins=128,
-                    sample_frequency=ENCODER_SAMPLE_RATE,
-                    frame_length=25,
-                    frame_shift=10,
-                )
-                for waveform in audio
-            ]
-        fbank = (torch.stack(banks) - FBANK_MEAN) / (2 * FBANK_STD)
-        frames = 1 + (lengths.to(fbank.device) - 400) // 160
+            x = audio.float() * (2**15)
+            if x.shape[-1] < _KALDI_FRAME_LEN:
+                x = nn_functional.pad(x, (0, _KALDI_FRAME_LEN - x.shape[-1]))
+            frames_raw = x.unfold(dimension=-1, size=_KALDI_FRAME_LEN, step=_KALDI_FRAME_SHIFT)
+            frames_dc = frames_raw - frames_raw.mean(dim=-1, keepdim=True)
+            pre = torch.empty_like(frames_dc)
+            pre[..., 0] = frames_dc[..., 0] * (1.0 - _KALDI_PREEMPH)
+            pre[..., 1:] = frames_dc[..., 1:] - _KALDI_PREEMPH * frames_dc[..., :-1]
+            window = cast(torch.Tensor, self._kaldi_window)
+            mel_fb = cast(torch.Tensor, self._kaldi_mel_fb)
+            spec = torch.fft.rfft(pre * window, n=_KALDI_PADDED_FFT).abs().pow(2)
+            mel = torch.matmul(spec, mel_fb).clamp_min(torch.finfo(torch.float32).eps).log()
+        fbank = (mel - FBANK_MEAN) / (2 * FBANK_STD)
+        frames = 1 + (lengths.to(fbank.device) - _KALDI_FRAME_LEN) // _KALDI_FRAME_SHIFT
         return fbank, frames.clamp(1, fbank.shape[1])
 
     def forward(
@@ -178,11 +202,13 @@ class BeatsClassifier(nn.Module):
     def __init__(self, beats: BEATs, config: HeadConfig | None = None) -> None:
         super().__init__()
         self.config = config = config or HeadConfig()
+        self.resampler = torchaudio.transforms.Resample(SAMPLE_RATE, ENCODER_SAMPLE_RATE)
         self.encoder = BeatsEncoder(beats, config)
         self.head = PoolingHead(self.encoder.dim, config)
 
     def forward(self, audio: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-        audio16 = torchaudio.functional.resample(audio, SAMPLE_RATE, ENCODER_SAMPLE_RATE)
+        with torch.autocast(device_type=audio.device.type, enabled=False):
+            audio16 = self.resampler(audio.float())
         frames, mask = self.encoder(
             audio16, lengths.to(audio.device) * (ENCODER_SAMPLE_RATE // SAMPLE_RATE)
         )
@@ -193,33 +219,36 @@ class BeatsClassifier(nn.Module):
 # --------------------------------------------------------------------------- #
 # Fine-tuning
 # --------------------------------------------------------------------------- #
-
-
-@torch.no_grad()
+@torch.inference_mode()
 def predict_audio(
-    model: BeatsClassifier, files: Sequence[Path], batch_size: int = 16
+    model: BeatsClassifier, files: SequenceSource, batch_size: int = 64
 ) -> np.ndarray:
     """Probabilities ``(recordings, classes)`` of a fine-tuned model on whole recordings."""
-    device = next(model.parameters()).device
-    model.eval()
+    raw_model = cast(BeatsClassifier, unwrap_compiled(model))
+    device = next(raw_model.parameters()).device
+    use_amp = device.type == "cuda"
+    raw_model.eval()
     outputs = []
-    frames_list = list(embed_recordings(model.encoder, files, batch_size))
-    for start in range(0, len(frames_list), 64):
-        group = frames_list[start : start + 64]
+    frames_list = list(embed_recordings(raw_model.encoder, files, batch_size))
+    for start in range(0, len(frames_list), 256):
+        group = frames_list[start : start + 256]
         lengths = torch.tensor([len(frames) for frames in group])
         data = torch.zeros(len(group), int(lengths.max()), group[0].shape[1])
         for row, frames in enumerate(group):
             data[row, : len(frames)] = torch.from_numpy(frames.astype(np.float32))
-        logits = model.head(data.to(device), frame_mask(lengths, data.shape[1], device))
-        outputs.append(torch.sigmoid(logits).cpu().numpy())
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+            logits = raw_model.head(
+                data.to(device, non_blocking=True), frame_mask(lengths, data.shape[1], device)
+            )
+        outputs.append(torch.sigmoid(logits).float().cpu().numpy())
     return np.concatenate(outputs)
 
 
 def train_finetune(
     beats: BEATs,
-    train_files: Sequence[Path],
+    train_files: SequenceSource,
     train_labels: np.ndarray,
-    val_files: Sequence[Path],
+    val_files: SequenceSource,
     val_labels: np.ndarray,
     config: HeadConfig | None = None,
     train_config: HeadTrainConfig | None = None,
@@ -227,34 +256,79 @@ def train_finetune(
 ) -> HeadResult:
     """Fine-tune BEATs and the head together on random ``chunk_seconds`` crops of 4 kHz audio."""
     config = config or HeadConfig()
-    cfg = train_config or HeadTrainConfig()
+    cfg = train_config or HeadTrainConfig(epochs=15, batch_size=16, compile=True)
     seed_everything(cfg.seed)
-    device = torch.device(cfg.device)
+    device = configure_torch_gpu(cfg.device)
     model = BeatsClassifier(beats, config).to(device)
+    step_model = maybe_compile(model, enabled=cfg.compile, dynamic=True)
+
     crop = round(config.chunk_seconds * SAMPLE_RATE)
-    dataset = CropDataset(
-        # partial, not lambda: DataLoader workers on Windows must pickle the transform
-        train_files,
-        train_labels,
-        crop,
-        transform=partial(normalise_rms, target=config.target_rms),
-    )
-    loader = sequence_loader(dataset, cfg.batch_size, True, cfg.num_workers, cfg.seed)
-    optimizer = torch.optim.AdamW(
+    train_store: VRAMSequenceStore | None
+    if isinstance(train_files, VRAMSequenceStore):
+        train_store = train_files
+    elif cfg.preload_vram:
+        train_store = VRAMSequenceStore.try_from_files(
+            train_files, device, reserve_bytes=8 * 1024**3, desc="VRAM train audio"
+        )
+    else:
+        train_store = None
+
+    val_source: SequenceSource
+    if isinstance(val_files, VRAMSequenceStore):
+        val_source = val_files
+    elif cfg.preload_vram and train_store is not None:
+        val_store = VRAMSequenceStore.try_from_files(
+            val_files, device, reserve_bytes=7 * 1024**3, desc="VRAM val audio"
+        )
+        val_source = val_store if val_store is not None else val_files
+    else:
+        val_source = val_files
+
+    if train_store is not None:
+        loader: VRAMBatchLoader | torch.utils.data.DataLoader[tuple[torch.Tensor, torch.Tensor]] = (
+            VRAMBatchLoader(
+                train_store,
+                train_labels,
+                cfg.batch_size,
+                crop=crop,
+                shuffle=True,
+                seed=cfg.seed,
+                target_rms=config.target_rms,
+            )
+        )
+    else:
+        train_paths = cast(list[Path], train_files)
+        transform = (
+            partial(normalise_rms, target=config.target_rms)
+            if config.target_rms is not None
+            else None
+        )
+        dataset = CropDataset(
+            # partial, not lambda: DataLoader workers on Windows must pickle the transform
+            train_paths,
+            train_labels,
+            crop,
+            transform=transform,
+        )
+        loader = sequence_loader(dataset, cfg.batch_size, True, cfg.num_workers, cfg.seed)
+
+    optimizer = make_adamw(
         [
             {"params": model.encoder.parameters(), "lr": cfg.backbone_lr},
             {"params": model.head.parameters(), "lr": cfg.lr},
         ],
+        lr=cfg.lr,
         weight_decay=cfg.weight_decay,
+        device=device,
     )
     history, best_epoch = fit(
         model,
-        model,
+        step_model,
         loader,
         optimizer,
         weighted_bce(train_labels, device),
         cfg.epochs,
-        lambda: predict_audio(model, val_files),
+        lambda: predict_audio(model, val_source, batch_size=cfg.val_batch_size),
         val_labels,
         progress,
     )

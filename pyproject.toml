@@ -20,6 +20,7 @@ dependencies=[
     "pyarrow>=25.0.1",
     "pyfonts>=1.4.1",
     "pypalettes>=0.2.1",
+    "safetensors>=0.8.0",
     "scikit-bio>=0.7.3",
     "scikit-learn>=1.9.0",
     "seaborn>=0.13.2",
@@ -60,7 +61,7 @@ dev = [
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-extend-exclude = ["src/classification/beats_model", "src/classification/atst_model", "src/classification/opera_model"]  # vendored BEATs / ATST-Frame / OPERA code (MIT)
+extend-exclude = ["src/classification/beats_model", "src/classification/atst_model", "src/classification/opera_model", "src/classification/audio_jepa_model"]  # vendored BEATs / ATST-Frame / OPERA / Audio-JEPA code (MIT)
 
 [tool.ruff.lint]
 select = [
@@ -124,5 +125,5 @@ module = [
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["src.classification.beats_model.*", "src.classification.atst_model.*", "src.classification.opera_model.*"]  # vendored BEATs / ATST-Frame / OPERA code (MIT)
+module = ["src.classification.beats_model.*", "src.classification.atst_model.*", "src.classification.opera_model.*", "src.classification.audio_jepa_model.*"]  # vendored BEATs / ATST-Frame / OPERA / Audio-JEPA code (MIT)
 ignore_errors = true

@@ -1,5 +1,7 @@
 # Esencja EDA 04 · Zbiór zintegrowany (ICBHI 2017 · HF_Lung_V1 · SPRSound)
 
+> **Własność SSOT (`ownership-matrix.md`):** **Rozdział 3 (`ch:preprocessing`)** — `tekst/preprocessing/05_synteza_jednolitego.tex` (`sec:eda_jednolity`) oraz ewaluacja normalizacji dla `tekst/preprocessing/04_normalizacja.tex` (`sec:normalizacja`). **Nie powtarzać w Rozdziale 2 (`ch:zbiory`)**, który opisuje wyłącznie surowe bazy osobno (`01–03`).  
+> **Powiązane raporty zbiorcze:** [`../preprocessing/audio_preprocessing_summary.md`](../preprocessing/audio_preprocessing_summary.md) (pełny raport „podgłaszania” i odszumiania), [`../models/classification_models_summary.md`](../models/classification_models_summary.md) (klasyfikatory — Rozdz. 4).  
 > **Źródło analizy:** [`notebooks/04_merge_datasets.ipynb`](../../notebooks/04_merge_datasets.ipynb)  
 > **Eksport figur PDF:** `reports/figures/04_merged/` (21 plików wektorowych PDF, fonty Type 42)  
 > **Jednostka analizy:** Całe nagrania osłuchowe ($n = 17\,022$ nagrań, $66{,}35\text{ h}$ audio) — **świadoma rezygnacja z segmentacji na cykle oddechowe**  
@@ -12,8 +14,8 @@
 
 Zintegrowany zbiór projektowy łączy trzy otwarte, komplementarne korpusy dźwięków oddechowych w jednorodny zasób liczący **17 022 pełnych nagrań osłuchowych** (**`66,35 h`** dźwięku mono): szpitalny korpus dorosłych **`HF_Lung_V1`** (`9 765` nagrań, `57,37%` liczebności / `40,69 h`, `61,33%` czasu audio), pediatryczny **`SPRSound 2022–2025`** (`6 337` nagrań, `37,23%` / `20,17 h`, `30,40%` czasu) oraz kliniczny **`ICBHI 2017`** (`920` nagrań, `5,40%` / `5,49 h`, `8,27%` czasu). Różnica między udziałem w liczbie plików a udziałem w czasie trwania wynika z trzech rozłącznych reżimów czasowych: stałych okien `15,00 s` w `HF_Lung_V1`, bimodalnych nagrań `9,22 s` i `15,36 s` w `SPRSound` (`2,34–15,36 s`) oraz długich nagrań `ICBHI` (mediana `20,00 s`, ogon do `86,20 s`, średnia całego korpusu $14{,}03 \pm 3{,}63\text{ s}$). Przy modelowaniu okienkowym (np. stałe okna `4–5 s`) rzeczywisty wkład baz odpowiada więc ich udziałowi **czasowemu**, a nie liczbie plików.
 
-**Audyt integralności technicznej i fizyczne uzasadnienie potoku `4 kHz + HP 80 Hz`:** Wszystkie `17 022` pliki są jednokanałowe (`16 230 PCM_16`, `792 PCM_24`), wolne od nagrań bliskich ciszy (`0 / 17 022`) oraz **pozbawione duplikatów binarnych SHA-256 między bazami** (jedyny dokładny duplikat w całym korpusie występuje wewnątrz `SPRSound`). Klipowanie (`|x| ≥ 0,99`) obejmuje `2 793` nagrania (`16,41%`: `56,74%` w `ICBHI`, `21,15%` w `SPRSound`, `9,53%` w `HF_Lung_V1`) i jest silnie związane ze sprzętem ($V = 0{,}332$, $p_{\text{FDR}} < 0{,}001$), lecz nie wykazuje globalnego skrótu z etykietą `Any anomaly` ($V = 0{,}006$, $p_{\text{FDR}} = 0{,}4315$). Składowa stała `|DC| > 0,01` dotyczy wyłącznie `29` nagrań z `ICBHI` (maks. `0,1901`). Analiza gęstości widmowej mocy (Welch PSD na natywnym próbkowaniu `4 / 8 / 10 / 44,1 kHz`) dostarcza dwóch kluczowych dowodów inżynierskich:
-1. **Bezstratność resamplingu do `4 000 Hz`:** We wszystkich 6 urządzeniach (w tym `AKG C417L` i `Meditron` nagrywanych w `44,1 kHz`) powyżej częstotliwości Nyquista `2 000 Hz` leży medianowo **`≤ 0,01%` energii**.
+**Audyt integralności technicznej i fizyczne uzasadnienie potoku `4 kHz + HP 80 Hz`:** Wszystkie `17 022` pliki są jednokanałowe (`16 230 PCM_16`, `792 PCM_24`), wolne od nagrań bliskich ciszy (`0 / 17 022`) oraz **pozbawione duplikatów binarnych SHA-256 między bazami** (jedyny dokładny duplikat w całym korpusie występuje wewnątrz `SPRSound`). Przesterowanie (`|x| ≥ 0,99`) obejmuje `2 793` nagrania (`16,41%`: `56,74%` w `ICBHI`, `21,15%` w `6 337` zaadnotowanych plikach `SPRSound` — wobec `20,80%` przy uwzględnieniu `230` plików `Poor Quality` w `03_sprsound_summary.md` — oraz `9,53%` w `HF_Lung_V1`) i jest silnie związane ze sprzętem ($V = 0{,}332$, $p_{\text{FDR}} < 0{,}001$), lecz nie wykazuje globalnego skrótu z etykietą `Any anomaly` ($V = 0{,}006$, $p_{\text{FDR}} = 0{,}4315$). Składowa stała `|DC| > 0,01` dotyczy wyłącznie `29` nagrań z `ICBHI` (maks. `0,1901`). Analiza gęstości widmowej mocy (Welch PSD na natywnym próbkowaniu `4 / 8 / 10 / 44,1 kHz`) dostarcza dwóch kluczowych dowodów inżynierskich:
+1. **Bezstratność przepróbkowania do `4 000 Hz`:** We wszystkich 6 urządzeniach (w tym `AKG C417L` i `Meditron` nagrywanych w `44,1 kHz`) powyżej częstotliwości Nyquista `2 000 Hz` leży medianowo **`≤ 0,01%` energii**.
 2. **Konieczność filtracji górnoprzepustowej `f_hp = 80 Hz`:** Udział energii `< 80 Hz` różni się **34-krotnie** między przetwornikami — od **`2,87%`** w `Yunting Model II` (wbudowany filtr HP) i **`17,45%`** w `3M Littmann 3200`, przez **`60,61%`** w `HF-Type-1`, aż po **`93,40%–98,61%`** w `AKGC417L`, `LittC2SE` i `Meditronie`.
 
 **Kluczowe ujednolicenia schematu w `src/dataset.py` i `src/data_pipeline.py`:**
@@ -34,7 +36,7 @@ Zintegrowany zbiór projektowy łączy trzy otwarte, komplementarne korpusy dźw
 
 ### A. Struktura źródeł i audyt integralności technicznej WAV ($n = 17\,022$)
 
-| Baza źródłowa | Nagrania ($n$) | Udział nagrań | Czas audio [h] | Udział czasu | Mediana (zakres) [s] | Natywne SR [Hz] | Klipowanie | `\|DC\| > 0,01` | Med. `< 80 Hz` | Med. `> 2 kHz` |
+| Baza źródłowa | Nagrania ($n$) | Udział nagrań | Czas audio [h] | Udział czasu | Mediana (zakres) [s] | Natywne SR [Hz] | Przesterowanie | `\|DC\| > 0,01` | Med. `< 80 Hz` | Med. `> 2 kHz` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`HF_Lung_V1`** | 9 765 | 57,37% | 40,69 | 61,33% | 15,00 (`15,00–15,00`) | `4 000` | 9,53% | 0 | 37,71% | 0,0000% |
 | **`SPRSound`** | 6 337 | 37,23% | 20,17 | 30,40% | 9,22 (`2,34–15,36`) | `8 000` | 21,15% | 0 | 2,87% | 0,0001% |
@@ -87,7 +89,7 @@ Zintegrowany zbiór projektowy łączy trzy otwarte, komplementarne korpusy dźw
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **Baza źródłowa × Sprzęt nagrywający** | 17 022 | 32 845,25 | 10 | $< 0{,}001$ | **0,982** | Niemal 1:1 splątanie (tylko `Litt3200` wspólne) |
 | **Sprzęt nagrywający × Lokalizacja** | 17 022 | 29 551,40 | 40 | $< 0{,}001$ | **0,589** | 100% `Brak` z `Litt3200` (`HF_Lung`), `Tc` z `ICBHI` |
-| Klipowanie (`\|x\|≥0,99`) × Sprzęt | 17 022 | 1 877,06 | 5 | $< 0{,}001$ | **0,332** | Silny efekt sprzętowy, brak skrótu z `Any` ($V = 0{,}006$) |
+| Przesterowanie (`\|x\|≥0,99`) × Sprzęt | 17 022 | 1 877,06 | 5 | $< 0{,}001$ | **0,332** | Silny efekt sprzętowy, brak skrótu z `Any` ($V = 0{,}006$) |
 | Baza (`HF_Lung` vs `SPRSound`) × `CAS` | 16 102 | 1 320,09 | 1 | $< 0{,}001$ | **0,286** | Dorośli `37,9%` vs dzieci `11,7%` (silniejsze niż `DAS`: `0,161`) |
 | Split (`train`/`test`) × `Any anomaly` | 17 022 | 136,80 | 1 | $< 0{,}001$ | **0,090** | Dryf `51,65%` (`train`) → `40,86%` (`test`) |
 | Split (`train`/`test`) × `DAS` (`crackles`) | 17 022 | 200,49 | 1 | $< 0{,}001$ | **0,109** | Dryf `33,37%` (`train`) → `21,33%` (`test`) |

@@ -232,8 +232,8 @@ class GlobalAttention(nn.Module):
         q = self.w_qs(x).view(batch, chunks, self.n_head, self.d_k).transpose(1, 2)
         k = self.w_ks(x).view(batch, chunks, self.n_head, self.d_k).transpose(1, 2)
         v = self.w_vs(x).view(batch, chunks, self.n_head, self.d_v).transpose(1, 2)
-        attn = torch.softmax(torch.matmul(q / self.temperature, k.transpose(2, 3)), dim=-1)
-        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(batch, chunks, -1)
+        out = F.scaled_dot_product_attention(q, k, v)
+        out = out.transpose(1, 2).contiguous().view(batch, chunks, -1)
         return cast(torch.Tensor, self.fc(out))
 
 

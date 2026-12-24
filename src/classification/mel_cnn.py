@@ -8,8 +8,10 @@ whole-recording feature statistics. Optionally a bidirectional LSTM/GRU between 
 the pooling turns the model into a CRNN (``MelCNNConfig.rnn``).
 
 Recordings are read from folders written by
-:func:`src.denoising.inference.save_processed_audio` (4 kHz, original or denoised), so
-training never waits for the denoiser.
+:func:`src.denoising.inference.save_processed_audio` (4 kHz, preprocessed with
+:class:`src.audio.AudioPreprocessor`, original or denoised), so training never waits for the
+denoiser. On 16 GB+ GPUs the 4 kHz ``float16`` audio fits directly in VRAM (~1.5 GB),
+eliminating disk I/O during training and validation.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pandas as pd
@@ -32,9 +34,27 @@ from tqdm.auto import tqdm
 
 from src.data_pipeline import MultiDatasetPipelineBuilder
 from src.denoising.training_data import DATASET_CHOICES, _datasets, split_by_group
+from src.runtime import (
+    auto_num_workers,
+    configure_torch_gpu,
+    make_adamw,
+    maybe_compile,
+    unwrap_compiled,
+)
+
+if TYPE_CHECKING:
+    from src.classification.frozen import VRAMBatchLoader, VRAMSequenceStore
 
 SAMPLE_RATE = MultiDatasetPipelineBuilder.FEATURE_SAMPLE_RATE
-TARGETS = ("crackles", "wheezes")
+TARGETS = ("crackles", "wheezes", "rhonchi")
+
+
+def labels_array(recordings: pd.DataFrame) -> np.ndarray:
+    """Return ``(recordings, classes)`` float32 targets with ``1.0 / 0.0 / np.nan``."""
+    return np.asarray(
+        recordings[list(TARGETS)].to_numpy(dtype=np.float32, na_value=np.nan),
+        dtype=np.float32,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -62,7 +82,7 @@ def collect_recordings(
             zip(("train", "test"), dataset.get_train_test(split, random_state), strict=True)
         )
         for part, frame in parts.items():
-            labels = frame.groupby("wav_path")[list(TARGETS)].max().astype(bool)
+            labels = frame.groupby("wav_path")[list(TARGETS)].max().astype("boolean")
             for row in frame.drop_duplicates("wav_path").itertuples(index=False):
                 wav_path = str(row.wav_path)
                 patient = getattr(row, "patient_id", None)
@@ -74,10 +94,12 @@ def collect_recordings(
                         else f"{name}:{wav_path}",
                         "source": name,
                         "part": part,
-                        **{target: bool(labels.loc[row.wav_path, target]) for target in TARGETS},
+                        **{target: labels.loc[row.wav_path, target] for target in TARGETS},
                     }
                 )
     table = pd.DataFrame(rows)
+    for target in TARGETS:
+        table[target] = table[target].astype("boolean")
     train = table[table["part"] == "train"]
     recordings = [
         Recording(Path(path), group, source)
@@ -137,7 +159,7 @@ class MelCNNConfig:
     n_fft: int = 256  # 64 ms window: short enough for crackles, 15.6 Hz bins
     hop_length: int = 40  # 10 ms frames
     n_mels: int = 48
-    f_min: float = 50.0
+    f_min: float = 80.0  # aligned with AudioPreprocessor.f_hp = 80 Hz
     f_max: float = 2000.0
     channels: tuple[int, ...] = (32, 64, 128, 256)
     dropout: float = 0.3
@@ -274,14 +296,17 @@ class MelCNN(nn.Module):
 @dataclass(frozen=True)
 class TrainConfig:
     epochs: int = 40
-    batch_size: int = 32
+    batch_size: int = 64
     lr: float = 1e-3
     weight_decay: float = 1e-2
     crop_seconds: float = 15.0
-    num_workers: int = 4
+    num_workers: int = field(default_factory=auto_num_workers)
     seed: int = 0
     amp: bool = True
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    preload_vram: bool = True
+    compile: bool = True
+    val_batch_size: int = 128
 
 
 @dataclass
@@ -311,34 +336,84 @@ def _loader(
     )
 
 
+class MaskedBCEWithLogitsLoss(nn.Module):
+    """Multi-label BCEWithLogitsLoss that ignores NaN targets (structural NA)."""
+
+    def __init__(self, pos_weight: torch.Tensor) -> None:
+        super().__init__()
+        self.register_buffer("pos_weight", pos_weight.float())
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        valid = torch.isfinite(targets)
+        safe_targets = torch.where(valid, targets, torch.zeros_like(targets))
+        per_element = nn.functional.binary_cross_entropy_with_logits(
+            logits,
+            safe_targets,
+            pos_weight=cast(torch.Tensor, self.pos_weight),
+            reduction="none",
+        )
+        masked = torch.where(valid, per_element, torch.zeros_like(per_element))
+        return masked.sum() / valid.sum().clamp_min(1)
+
+
+def weighted_bce(labels: np.ndarray, device: torch.device) -> MaskedBCEWithLogitsLoss:
+    """Masked BCE with per-class ``pos_weight = negatives / positives`` on annotated rows."""
+    arr = np.asarray(labels, dtype=np.float32)
+    positives = np.sum(arr == 1.0, axis=0)
+    negatives = np.sum(arr == 0.0, axis=0)
+    pos_weight = negatives / np.maximum(positives, 1.0)
+    return MaskedBCEWithLogitsLoss(torch.as_tensor(pos_weight, dtype=torch.float32, device=device))
+
+
 def _mean_auc(labels: np.ndarray, probabilities: np.ndarray) -> list[float]:
-    return [
-        float(roc_auc_score(labels[:, k], probabilities[:, k]))
-        if 0 < labels[:, k].sum() < len(labels)
-        else math.nan
-        for k in range(labels.shape[1])
-    ]
+    aucs: list[float] = []
+    for k in range(labels.shape[1]):
+        valid = ~np.isnan(labels[:, k])
+        y = labels[valid, k]
+        if len(y) > 0 and 0 < y.sum() < len(y):
+            aucs.append(float(roc_auc_score(y, probabilities[valid, k])))
+        else:
+            aucs.append(math.nan)
+    return aucs
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def predict(
     model: MelCNN,
-    files: Sequence[Path],
-    batch_size: int = 16,
+    files: Sequence[Path] | VRAMSequenceStore,
+    batch_size: int = 128,
     device: str | None = None,
     num_workers: int = 0,
 ) -> np.ndarray:
     """Probabilities ``(recordings, classes)`` from whole recordings."""
-    device = device or str(next(model.parameters()).device)
+    from src.classification.frozen import VRAMSequenceStore
+
+    raw_model = cast(MelCNN, unwrap_compiled(model))
+    resolved = torch.device(device) if device is not None else next(raw_model.parameters()).device
+    use_amp = resolved.type == "cuda"
+    raw_model.eval()
+    outputs = []
+
+    if isinstance(files, VRAMSequenceStore):
+        order = np.argsort(files.lengths)
+        for start in range(0, len(order), batch_size):
+            idx = order[start : start + batch_size]
+            audio, lengths = files.gather_batch(idx, dtype=torch.float32)
+            with torch.autocast(device_type=resolved.type, dtype=torch.bfloat16, enabled=use_amp):
+                logits = raw_model(audio, lengths)
+            outputs.append(torch.sigmoid(logits).float().cpu().numpy())
+        probabilities = np.concatenate(outputs)
+        result = np.empty_like(probabilities)
+        result[order] = probabilities
+        return result
+
     # sort by length so each batch pads little, then restore the input order
     sizes = np.array([np.load(path, mmap_mode="r").size for path in files])
     order = np.argsort(sizes)
     dataset = RecordingAudioDataset([files[i] for i in order], np.zeros((len(files), 1)))
-    model.eval()
-    outputs = []
     for audio, lengths, _ in _loader(dataset, batch_size, False, num_workers):
-        with torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16):
-            logits = model(audio.to(device, non_blocking=True), lengths)
+        with torch.autocast(device_type=resolved.type, dtype=torch.bfloat16, enabled=use_amp):
+            logits = raw_model(audio.to(resolved, non_blocking=True), lengths)
         outputs.append(torch.sigmoid(logits).float().cpu().numpy())
     probabilities = np.concatenate(outputs)
     result = np.empty_like(probabilities)
@@ -347,9 +422,9 @@ def predict(
 
 
 def train_classifier(
-    train_files: Sequence[Path],
+    train_files: Sequence[Path] | VRAMSequenceStore,
     train_labels: np.ndarray,
-    val_files: Sequence[Path],
+    val_files: Sequence[Path] | VRAMSequenceStore,
     val_labels: np.ndarray,
     model_config: MelCNNConfig | None = None,
     train_config: TrainConfig | None = None,
@@ -357,26 +432,69 @@ def train_classifier(
 ) -> TrainResult:
     """Train with BCE (positive classes re-weighted) and keep the epoch with the best mean
     validation AUC."""
+    from src.classification.frozen import VRAMBatchLoader, VRAMSequenceStore
+
     model_config = model_config or MelCNNConfig()
     cfg = train_config or TrainConfig()
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
-    device = torch.device(cfg.device)
+    device = configure_torch_gpu(cfg.device)
     model = MelCNN(model_config).to(device)
+    raw_cnn = model.cnn
+    compiled_cnn: nn.Sequential | None = None
+    # MelCNN without RNN compiles cleanly end-to-end; CRNN uses pack_padded_sequence(.cpu())
+    # so compiling model.cnn once avoids graph breaks while fusing all 2-D convolutions.
+    if cfg.compile and device.type == "cuda" and model_config.rnn is None:
+        step_model: nn.Module = maybe_compile(model, enabled=True, dynamic=True)
+    else:
+        if cfg.compile and device.type == "cuda" and model_config.rnn is not None:
+            compiled_cnn = cast(nn.Sequential, maybe_compile(raw_cnn, enabled=True, dynamic=True))
+            model.cnn = compiled_cnn
+        step_model = model
 
     crop = round(cfg.crop_seconds * model_config.sample_rate)
-    train_set = RecordingAudioDataset(train_files, train_labels, crop_samples=crop)
-    generator = torch.Generator().manual_seed(cfg.seed)
-    loader = _loader(train_set, cfg.batch_size, True, cfg.num_workers, generator)
+    train_store: VRAMSequenceStore | None
+    if isinstance(train_files, VRAMSequenceStore):
+        train_store = train_files
+    elif cfg.preload_vram:
+        train_store = VRAMSequenceStore.try_from_files(
+            train_files, device, reserve_bytes=3 * 1024**3, desc="VRAM train audio"
+        )
+    else:
+        train_store = None
 
-    positives = train_labels.sum(axis=0)
-    pos_weight = torch.as_tensor(
-        (len(train_labels) - positives) / np.maximum(positives, 1),
-        dtype=torch.float32,
-        device=device,
+    val_source: Sequence[Path] | VRAMSequenceStore
+    if isinstance(val_files, VRAMSequenceStore):
+        val_source = val_files
+    elif cfg.preload_vram and train_store is not None:
+        val_store = VRAMSequenceStore.try_from_files(
+            val_files, device, reserve_bytes=2 * 1024**3, desc="VRAM val audio"
+        )
+        val_source = val_store if val_store is not None else val_files
+    else:
+        val_source = val_files
+
+    loader: DataLoader[tuple[torch.Tensor, torch.Tensor]] | VRAMBatchLoader
+    if train_store is not None:
+        loader = VRAMBatchLoader(
+            train_store,
+            train_labels,
+            cfg.batch_size,
+            crop=crop,
+            shuffle=True,
+            seed=cfg.seed,
+        )
+    else:
+        train_set = RecordingAudioDataset(
+            cast(Sequence[Path], train_files), train_labels, crop_samples=crop
+        )
+        generator = torch.Generator().manual_seed(cfg.seed)
+        loader = _loader(train_set, cfg.batch_size, True, cfg.num_workers, generator)
+
+    criterion = weighted_bce(train_labels, device)
+    optimizer = make_adamw(
+        model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, device=device
     )
-    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
         optimizer, max_lr=cfg.lr, total_steps=cfg.epochs * len(loader), pct_start=0.1
     )
@@ -386,31 +504,42 @@ def train_classifier(
     best_score, best_epoch, best_state = -math.inf, 0, None
     for epoch in tqdm(range(1, cfg.epochs + 1), desc="epoki", disable=not progress, leave=False):
         model.train()
-        total, batches = 0.0, 0
+        total_loss = torch.zeros((), device=device)
+        batches = 0
         for audio, lengths, labels in loader:
+            audio_dev = audio if audio.device == device else audio.to(device, non_blocking=True)
+            labels_dev = labels if labels.device == device else labels.to(device, non_blocking=True)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-                logits = model(audio.to(device, non_blocking=True), lengths)
-            loss = criterion(logits.float(), labels.to(device))
+                logits = step_model(audio_dev, lengths)
+            loss = criterion(logits.float(), labels_dev)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
             scheduler.step()
-            total += float(loss.detach())
+            total_loss.add_(loss.detach())
             batches += 1
-        val_probabilities = predict(model, val_files, device=str(device))
+        val_probabilities = predict(
+            model, val_source, batch_size=cfg.val_batch_size, device=str(device)
+        )
         aucs = _mean_auc(val_labels, val_probabilities)
         score = float(np.nanmean(aucs))
         history.append(
             {
                 "epoch": epoch,
-                "train_loss": total / max(batches, 1),
+                "train_loss": float(total_loss.item()) / max(batches, 1),
                 **{f"val_auc_{t}": a for t, a in zip(TARGETS, aucs, strict=False)},
                 "val_auc_mean": score,
             }
         )
         if score > best_score:
             best_score, best_epoch = score, epoch
+            if compiled_cnn is not None:
+                model.cnn = raw_cnn
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            if compiled_cnn is not None:
+                model.cnn = compiled_cnn
+    if compiled_cnn is not None:
+        model.cnn = raw_cnn
     if best_state is not None:
         model.load_state_dict(best_state)
     model.eval()

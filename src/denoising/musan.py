@@ -147,10 +147,12 @@ class MusanNoise:
         coupling_cutoff_hz: tuple[float, float] | None = (500.0, 1500.0),
         sample_rate: int = PIPELINE_SAMPLE_RATE,
         min_relative_rms: float = 0.3,
+        min_freq_hz: float = MIN_NOISE_FREQ_HZ,
     ) -> None:
         self.sr = sample_rate
         self.coupling_cutoff_hz = coupling_cutoff_hz
         self.min_relative_rms = min_relative_rms
+        self.min_freq_hz = float(min_freq_hz)
         cache_dir = Path(cache_dir)
         self.categories: list[str] = []
         self.category_probabilities: list[float] = []
@@ -204,10 +206,10 @@ class MusanNoise:
         if self.coupling_cutoff_hz is not None:
             cutoff = rng.uniform(*self.coupling_cutoff_hz)
             sos = signal.butter(
-                2, [MIN_NOISE_FREQ_HZ, cutoff], btype="bandpass", fs=self.sr, output="sos"
+                2, [self.min_freq_hz, cutoff], btype="bandpass", fs=self.sr, output="sos"
             )
         else:
-            sos = signal.butter(2, MIN_NOISE_FREQ_HZ, btype="highpass", fs=self.sr, output="sos")
+            sos = signal.butter(2, self.min_freq_hz, btype="highpass", fs=self.sr, output="sos")
         noise = signal.sosfilt(sos, noise)
         return np.asarray(noise / (np.std(noise) + 1e-12), dtype=np.float32)
 

@@ -27,7 +27,12 @@ from scipy.signal import resample_poly
 from torch.utils.data import Dataset as TorchDataset
 from tqdm import tqdm
 
-from src.data_pipeline import MultiDatasetPipelineBuilder, _load_feature_audio
+from src.data_pipeline import (
+    AudioProcessor,
+    MultiDatasetPipelineBuilder,
+    _load_feature_audio,
+    processed_audio_path,
+)
 from src.dataset import Dataset, HFLungSoundDataset, ICBHIDataset, SPRSoundDataset
 from src.denoising.noise import NoiseSource, mix_at_snr
 
@@ -106,24 +111,51 @@ def _cache_file(recording: Recording, cache_dir: Path) -> Path:
     return cache_dir / f"{recording.source}_{recording.path.stem}_{digest.hexdigest()[:10]}.npy"
 
 
-def _cache_recording(recording: Recording, cache_dir: Path) -> None:
+def _resolve_cache_file(
+    recording: Recording, cache_dir: Path, audio_dir: Path | None = None
+) -> Path:
+    """Prefer an existing shared ``audio_dir`` file (from ``save_processed_audio``) if present."""
+    if audio_dir is not None:
+        shared = processed_audio_path(recording.path, audio_dir)
+        if shared.is_file():
+            return shared
+    return _cache_file(recording, cache_dir)
+
+
+def _cache_recording(
+    recording: Recording,
+    cache_dir: Path,
+    audio_preprocessor: AudioProcessor | None = None,
+) -> None:
     target = _cache_file(recording, cache_dir)
     if target.exists():
         return
-    audio, _ = _load_feature_audio(str(recording.path), PIPELINE_SAMPLE_RATE)
+    audio, _ = _load_feature_audio(str(recording.path), PIPELINE_SAMPLE_RATE, audio_preprocessor)
     temporary = target.with_suffix(".tmp.npy")
-    np.save(temporary, audio.astype(np.float32))
+    np.save(temporary, np.asarray(audio, dtype=np.float16))
     temporary.replace(target)
 
 
-def build_cache(recordings: Sequence[Recording], cache_dir: Path, n_jobs: int = -1) -> None:
-    """Resample every recording to the pipeline rate once and store it as ``.npy``."""
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    missing = [rec for rec in recordings if not _cache_file(rec, cache_dir).exists()]
+def build_cache(
+    recordings: Sequence[Recording],
+    cache_dir: Path,
+    n_jobs: int = -1,
+    audio_preprocessor: AudioProcessor | None = None,
+    audio_dir: Path | None = None,
+) -> None:
+    """Resample (and optionally preprocess) every recording at 4 kHz once as float16 ``.npy``.
+
+    Recordings already present in ``audio_dir`` (built with the same ``audio_preprocessor``)
+    are skipped so no duplicate files are written into ``cache_dir``.
+    """
+    missing = [
+        rec for rec in recordings if not _resolve_cache_file(rec, cache_dir, audio_dir).exists()
+    ]
     if not missing:
         return
+    cache_dir.mkdir(parents=True, exist_ok=True)
     Parallel(n_jobs=n_jobs)(
-        delayed(_cache_recording)(rec, cache_dir)
+        delayed(_cache_recording)(rec, cache_dir, audio_preprocessor)
         for rec in tqdm(missing, desc=f"Caching recordings at {PIPELINE_SAMPLE_RATE} Hz")
     )
 
@@ -155,15 +187,17 @@ class NoisyCleanDataset(TorchDataset[tuple[torch.Tensor, torch.Tensor]]):
         train: bool = True,
         seed: int = 0,
         max_segments: int | None = None,
+        audio_dir: Path | None = None,
     ) -> None:
         self.cache_dir = cache_dir
+        self.audio_dir = audio_dir
         self.noise = noise
         self.snrs = tuple(snrs_db)
         self.segment_len = int(segment_seconds * PIPELINE_SAMPLE_RATE)
         self.model_sample_rate = model_sample_rate
         self.train = train
         self.seed = seed
-        self.files = [_cache_file(rec, cache_dir) for rec in recordings]
+        self.files = [_resolve_cache_file(rec, cache_dir, audio_dir) for rec in recordings]
         self.index = self._segment_index()
         if max_segments is not None and len(self.index) > max_segments:
             picks = np.random.default_rng(seed).choice(len(self.index), max_segments, replace=False)

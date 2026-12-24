@@ -21,6 +21,7 @@ import math
 from functools import partial
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 
@@ -92,22 +93,27 @@ class Attention(nn.Module):
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]
-        attn = (q @ k.transpose(-2, -1)) * self.scale
-        if mask is not None:
-            attn += mask
-        attn = attn.softmax(dim=-1)
-        attn = self.attn_drop(attn)
-        x = (attn @ v).transpose(1, 2).reshape(B, N, C)
+        x = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=mask,
+            dropout_p=self.attn_drop.p if self.training else 0.0,
+            scale=self.scale,
+        )
+        x = x.transpose(1, 2).reshape(B, N, C)
         x = self.proj(x)
         x = self.proj_drop(x)
-        return x, attn
+        return x, None
 
 
 def get_attention_mask(x, length):
     batch_size, max_len, _ = x.shape
-    mask = torch.arange(max_len, device=length.device).expand(batch_size, max_len) >= length[:, None]
-    mask = -10000.0 * mask[:, None, None, :]
-    return mask.expand(batch_size, 1, max_len, max_len).to(x.device)
+    length = length.to(x.device).clamp(min=1)
+    if bool((length >= max_len).all()):
+        return None
+    # True = keep, False = mask out; broadcasts (B, 1, 1, max_len) inside SDPA.
+    return (torch.arange(max_len, device=x.device)[None, :] < length[:, None])[:, None, None, :]
 
 
 class Block(nn.Module):

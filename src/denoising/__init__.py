@@ -11,7 +11,7 @@
 
 from src.denoising.base import DenoisingModel
 from src.denoising.cmgan import CMGAN, CMGANConfig
-from src.denoising.inference import enhance_signal, save_processed_audio
+from src.denoising.inference import enhance_signal, has_audio_dir, save_processed_audio
 from src.denoising.manner import MANNER, MANNERConfig
 from src.denoising.models import MODELS, build_model, load_model, load_weights, model_config
 from src.denoising.wave_u_net import WaveUNet, WaveUNetConfig
@@ -27,6 +27,7 @@ __all__ = [
     "WaveUNetConfig",
     "build_model",
     "enhance_signal",
+    "has_audio_dir",
     "load_model",
     "load_weights",
     "model_config",

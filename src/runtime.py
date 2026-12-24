@@ -12,6 +12,7 @@ classification (``src.classification``) pipelines:
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import warnings
 from collections.abc import Iterable
@@ -123,6 +124,9 @@ def unwrap_compiled(model: nn.Module) -> nn.Module:
     return cast(nn.Module, getattr(model, "_orig_mod", model))
 
 
+_TRITON_WARNED = False
+
+
 def maybe_compile(
     model: nn.Module,
     *,
@@ -131,6 +135,7 @@ def maybe_compile(
     mode: str = "default",
 ) -> nn.Module:
     """Compile ``model`` on CUDA with TorchInductor, falling back gracefully on CPU/errors."""
+    global _TRITON_WARNED
     if not enabled:
         return model
     try:
@@ -138,6 +143,17 @@ def maybe_compile(
     except StopIteration:
         return model
     if param.device.type != "cuda":
+        return model
+    if importlib.util.find_spec("triton") is None:
+        # torch.compile is lazy: without Triton (e.g. on Windows) it only fails on the first
+        # forward pass, so check up front and stay in eager mode.
+        if not _TRITON_WARNED:
+            warnings.warn(
+                "Triton is not installed; torch.compile disabled, continuing in eager mode.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            _TRITON_WARNED = True
         return model
     try:
         compiled = torch.compile(model, dynamic=dynamic, mode=mode)

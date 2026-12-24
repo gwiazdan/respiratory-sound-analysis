@@ -49,7 +49,13 @@ from src.denoising.manner import GlobalAttention as MannerGlobalAttention
 from src.denoising.noise import SyntheticClinicalNoise
 from src.denoising.training import CMGANRecipe
 from src.denoising.training_data import NoisyCleanDataset, Recording, _cache_file, build_cache
-from src.runtime import auto_num_workers, configure_torch_gpu, unwrap_compiled, variant_key
+from src.runtime import (
+    auto_num_workers,
+    configure_torch_gpu,
+    denoiser_run,
+    unwrap_compiled,
+    variant_key,
+)
 
 
 def _make_sine_wav(path: Path, freq_hz: float, amplitude: float, sr: int = 4000, seconds: float = 2.0) -> None:
@@ -371,6 +377,16 @@ def test_runtime_helpers_and_variant_key(tmp_path: Path) -> None:
     key_raw = variant_key("cmgan", tmp_path, None)
     key_pre = variant_key("cmgan", tmp_path, pre)
     assert key_pre == f"{key_raw}_{pre.cache_tag}"
+
+    # Denoiser trained on preprocessed audio: tag is part of the run name and is not doubled.
+    run = denoiser_run("wave-u-net", pre)
+    assert run == f"wave_u_net_{pre.cache_tag}"
+    assert denoiser_run("wave-u-net") == "wave_u_net"
+    (tmp_path / run).mkdir()
+    (tmp_path / run / "best.pt").write_bytes(b"12345")
+    key = variant_key(run, tmp_path, pre)
+    assert key.startswith(f"{run}_5_")
+    assert key.count(pre.cache_tag) == 1
 
     assert auto_num_workers(4) >= 0
     configure_torch_gpu("cpu")

@@ -129,3 +129,7 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = ["src.classification.beats_model.*", "src.classification.atst_model.*", "src.classification.opera_model.*", "src.classification.audio_jepa_model.*"]  # vendored BEATs / ATST-Frame / OPERA / Audio-JEPA code (MIT)
 ignore_errors = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

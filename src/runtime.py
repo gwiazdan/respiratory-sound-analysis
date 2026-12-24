@@ -160,11 +160,25 @@ def variant_key(
 
     * ``run=None`` without preprocessor -> ``"raw"`` (legacy compatibility),
     * ``run=None`` with preprocessor -> ``f"raw_{preprocessor.cache_tag}"``,
-    * ``run="cmgan"`` -> ``f"cmgan_{size}_{mtime}"`` (+ ``f"_{preprocessor.cache_tag}"``).
+    * ``run="cmgan"`` -> ``f"cmgan_{size}_{mtime}"`` (+ ``f"_{preprocessor.cache_tag}"``, unless
+      ``run`` already ends with that tag, see :func:`denoiser_run`).
     """
     if run is None:
         base = "raw"
     else:
         stat = (models_dir / run / "best.pt").stat()
         base = f"{run}_{stat.st_size}_{stat.st_mtime_ns // 10**9}"
+    if preprocessor is None or (run is not None and run.endswith(f"_{preprocessor.cache_tag}")):
+        # A denoiser run trained on preprocessed audio already carries the tag in its name.
+        return base
+    return f"{base}_{preprocessor.cache_tag}"
+
+
+def denoiser_run(model: str, preprocessor: AudioNormalizer | None = None) -> str:
+    """Name of the ``models/`` folder of denoiser ``model`` trained on ``preprocessor`` output.
+
+    ``denoiser_run("wave-u-net", pre)`` -> ``f"wave_u_net_{pre.cache_tag}"``; without a
+    preprocessor the plain model name (legacy runs trained on raw audio).
+    """
+    base = model.replace("-", "_")
     return f"{base}_{preprocessor.cache_tag}" if preprocessor is not None else base

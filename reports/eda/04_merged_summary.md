@@ -5,7 +5,7 @@
 > **Źródło analizy:** [`notebooks/04_merge_datasets.ipynb`](../../notebooks/04_merge_datasets.ipynb)  
 > **Eksport figur PDF:** `reports/figures/04_merged/` (21 plików wektorowych PDF, fonty Type 42)  
 > **Jednostka analizy:** Całe nagrania osłuchowe ($n = 17\,022$ nagrań, $66{,}35\text{ h}$ audio) — **świadoma rezygnacja z segmentacji na cykle oddechowe**  
-> **Częstotliwość referencyjna i standaryzacja:** $4\,000\text{ Hz}$ (`resample_poly`) oraz `AudioPreprocessor(f_hp=80, f_low=100, f_high=400, target_rms=0.1)`  
+> **Częstotliwość referencyjna i standaryzacja:** $4\,000\text{ Hz}$ (`resample_poly`) oraz kanoniczny `AudioPreprocessor` — **`soft band rms`** (`f_hp=80`, `f_low=100`, `f_high=400`, `target_rms=0.05`, gładki limiter $C^1$ `tanh` `soft_knee=0.3 → ceiling=0.99`)  
 > **Status i reprodukowalność:** Analiza eksploracyjna i walidacja potoku integracji (`src/dataset.py`, `src/data_pipeline.py`, `src/audio.py`; surowe dane *read-only*, `seed = 42`, rewizja Git `a693c86`, Python `3.12.16`, `numpy==2.5.2`, `pandas==3.0.5`, `scipy==1.18.1`, `statsmodels==0.15.0`)
 
 ---
@@ -25,10 +25,10 @@ Zintegrowany zbiór projektowy łączy trzy otwarte, komplementarne korpusy dźw
 
 **Profil klasyfikacji (binarnej, wieloetykietowej i CAS/DAS):** Fuzja trzech silnie niezbalansowanych baz (`ICBHI` `68,8%`, `HF_Lung` `61,0%`, `SPRSound` `28,3%`) daje w zadaniu **binarnym (`Normal` vs `Abnormal`)** niemal idealny balans **`49,25%`** (`8 383 / 17 022`, `pos_weight = 1,03`). W taksonomii **`CAS / DAS`** obie klasy nadrzędne są również niemal równo zbalansowane (**`DAS = 30,69%`**, `pw = 2,26`; **`CAS = 29,05%`**, `pw = 2,44` wśród `16 438` rozstrzygniętych) i statystycznie niemal ortogonalne (`CAS & DAS = 8,78%`, `Jaccard = 0,183`, $\varphi = +0{,}034$ w podzbiorze `HF_Lung + SPRSound`). Co kluczowe, **aż `21,36%` nagrań `CAS` (`948 / 4 439`) stanowią wyłącznie furczenia bez towarzyszących świstów** (`70,33%` same świsty, `8,31%` współwystępowanie), co empirycznie dowodzi, że pomijanie lub zerowanie `rhonchi` traci ponad piątą część szmerów ciągłych. Dodatkowo populacja dorosłych (`HF_Lung_V1`: `CAS 37,88% > DAS 35,27%`) wyraźnie kontrastuje z pediatrią (`SPRSound`: `DAS 20,21% > CAS 11,68%`, $V = 0{,}286$ dla `CAS` vs $V = 0{,}161$ dla `DAS`). Po kontroli domeny nagrania `Tylko CAS` wykazują w obu bazach istotnie wyższe `ZCR`, środek ciężkości i `Rolloff` ($p_{\text{FDR}} < 0{,}001$), a w `SPRSound` niższy `Crest Factor` ($r_{\text{rb}} = -0{,}258$, zgodny z ciągłą obwiednią świstów wobec impulsowych trzeszczeń).
 
-**Ilościowa ewaluacja `AudioPreprocessor`, splątanie domenowe i audyt podziału `train/test`:** W połączonym zbiorze występuje niemal 1:1 splątanie `baza × sprzęt` ($V = 0{,}982$, $p_{\text{FDR}} < 0{,}001$), a na surowych danych generuje ono **efekt Simpsona w głośności (`RMS`)**: globalnie nagrania patologiczne wydają się niemal dwukrotnie głośniejsze (`0,0195` vs `0,0107`, $r_{\text{rb}} = +0{,}384$), choć jest to w dużej mierze artefakt 21,6-krotnej różnicy głośności między `AKGC417L` (`0,1812`) a `Yunting` (`0,0084`). Zastosowanie `AudioPreprocessor` (HP `80 Hz` + wyrównanie `P30–P85` RMS w paśmie `100–400 Hz` do `0,1`):
-- **kompresuje rozpiętość median RMS między 6 urządzeniami z `21,57×` do `1,33×`** (`0,1417–0,1891`), redukuje $\eta^2$ sprzętu dla RMS z `0,5109` do `0,3192` i drastycznie stabilizuje rozkłady (outliery RMS spadają z `10,4%` do `1,5%`, `Crest Factor` z `5,3%` do `0,2%` przy skośności `-0,03`),
-- **znosi zależność RMS od patologii w `ICBHI`** ($r_{\text{rb}}: +0{,}184 \to +0{,}019$, $p = 0{,}641$) oraz redukuje ją prawie 2-krotnie w `HF_Lung_V1` (`+0,278 → +0,142`) i `SPRSound` (`+0,203 → +0,116`),
-- **ujawnia jednocześnie granice samej normalizacji głośności:** po usunięciu wspólnego artefaktu `< 80 Hz` cechy widmowe zachowują silną sygnaturę przetwornika ($\varepsilon^2 \approx 0{,}71\text{--}0{,}73$), wynikającą m.in. ze sprzętowego tłumienia `> 400 Hz` w `Yunting Model II`. Równocześnie domyślny podział `train/test` (`13 229 / 3 793`) wykazuje dryf etykiet (`Any anomaly`: `51,65% → 40,86%`, `DAS`: `33,37% → 21,33%`, $V = 0{,}090\text{--}0{,}109$).
+**Ilościowa ewaluacja `AudioPreprocessor` (`soft band rms`), splątanie domenowe i audyt podziału `train/test`:** W połączonym zbiorze występuje niemal 1:1 splątanie `baza × sprzęt` ($V = 0{,}982$, $p_{\text{FDR}} < 0{,}001$), a na surowych danych generuje ono **efekt Simpsona w głośności (`RMS`)**: globalnie nagrania patologiczne wydają się niemal dwukrotnie głośniejsze (`0,0195` vs `0,0107`, $r_{\text{rb}} = +0{,}384$), choć jest to w dużej mierze artefakt 21,6-krotnej różnicy głośności między `AKGC417L` (`0,1812`) a `Yunting` (`0,0084`). Zastosowanie kanonicznego `AudioPreprocessor` (`soft band rms`: HP `80 Hz` + wyrównanie `P30–P85` RMS w paśmie `100–400 Hz` do `target_rms = 0,05` + gładki limiter $C^1$ `tanh` z kolanem `soft_knee = 0,3` do `0,99` zamiast twardego `clip`):
+- **kompresuje rozpiętość median RMS między 6 urządzeniami z `21,57×` do `1,33×`** (`0,0760–0,1011`, mediana korpusu `0,0891`), silnie redukuje efekt sprzętu dla RMS ($\eta^2: 0{,}5109 \to 0{,}2214$, $\varepsilon^2: 0{,}3436 \to 0{,}2934$) oraz zachowuje dynamikę impulsów trzeszczeń (`Crest Factor` mediana `10,45`, outliery spadają z `5,3%` do **`0,1%`** przy skośności **`+0,09`**, $\varepsilon^2$ sprzętu `0,5444 → 0,3661`),
+- **znosi zależność RMS od patologii w `ICBHI`** ($r_{\text{rb}}: +0{,}184 \to +0{,}026$, $p = 0{,}532$), redukuje ją **3,6-krotnie w `SPRSound`** (`+0,203 → +0,056`) oraz wyraźnie w `HF_Lung_V1` (`+0,278 → +0,175`) i w całym korpusie (`+0,384 → +0,272`),
+- **ujawnia jednocześnie granice samej normalizacji głośności:** po usunięciu wspólnego artefaktu `< 80 Hz` cechy widmowe zachowują silną sygnaturę przetwornika ($\varepsilon^2 \approx 0{,}71\text{--}0{,}74$), wynikającą m.in. ze sprzętowego tłumienia `> 400 Hz` w `Yunting Model II`. Równocześnie domyślny podział `train/test` (`13 229 / 3 793`) wykazuje dryf etykiet (`Any anomaly`: `51,65% → 40,86%`, `DAS`: `33,37% → 21,33%`, $V = 0{,}090\text{--}0{,}109$).
 
 ---
 
@@ -59,28 +59,28 @@ Zintegrowany zbiór projektowy łączy trzy otwarte, komplementarne korpusy dźw
 - **Współwystępowanie par (na parach bez `NA`):** `crackles × wheezes`: $k = 1\,384$ (`8,13%`, `Jaccard = 0,1805`, $\varphi = +0{,}0639$); `wheezes × rhonchi`: $k = 369$ (`2,29%`, `Jaccard = 0,0831`, $\varphi = +0{,}0459$); `crackles × rhonchi`: $k = 301$ (`1,87%`, `Jaccard = 0,0524`, $\varphi = -0{,}0425$); `DAS × CAS` (`n = 16 102`): $k = 1\,414$ (`8,78%`, `Jaccard = 0,1825`, $\varphi = +0{,}0340$).
 - **Struktura 4-klasowa (`HF_Lung + SPRSound`, $n = 16\,102$):** `Normal` `8 352` (`51,87%`), `Tylko DAS` `3 311` (`20,56%`), `Tylko CAS` `3 025` (`18,79%`), `CAS & DAS` `1 414` (`8,78%`). Wśród `4 439` nagrań `CAS`: `Tylko świsty` `3 122` (`70,33%`), **`Tylko furczenia` `948` (`21,36%`)**, `Świsty + furczenia` `369` (`8,31%`).
 
-### C. Cechy akustyczne (4 kHz) — przed vs po `AudioPreprocessor` oraz redukcja efektu sprzętu ($n = 17\,022$)
+### C. Cechy akustyczne (4 kHz) — przed vs po `AudioPreprocessor` (`soft band rms`) oraz redukcja efektu sprzętu ($n = 17\,022$)
 
 | Cecha akustyczna | Mediana (IQR) PRZED | Outliery IQR PRZED | Mediana (IQR) PO | Outliery IQR PO | Skośność (`przed → po`) | $\eta^2$ sprzęt (`przed → po`) | $\varepsilon^2$ sprzęt (`przed → po`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Wartość skuteczna RMS** | 0,0145 (0,0204) | 1 768 (10,4%) | **0,1652 (0,0507)** | **252 (1,5%)** | `5,10 → 1,98` | **`0,5109 → 0,3192`** | `0,3436 → 0,4285` |
+| **Wartość skuteczna RMS** | 0,0145 (0,0204) | 1 768 (10,4%) | **0,0891 (0,0309)** | **552 (3,2%)** | `5,10 → 1,82` | **`0,5109 → 0,2214`** | **`0,3436 → 0,2934`** |
 | Współczynnik ZCR | 0,0830 (0,0503) | 1 275 (7,5%) | 0,1441 (0,1218) | 316 (1,9%) | `2,18 → 1,25` | `0,3575 → 0,5641` | `0,4042 → 0,7098` |
-| Współczynnik szczytu (CF) | 22,49 (31,96) | 895 (5,3%) | **5,99 (1,80)** | **29 (0,2%)** | **`1,85 → -0,03`** | `0,3766 → 0,4113` | **`0,5444 → 0,4305`** |
-| Centroid widmowy [Hz] | 249,17 (217,80) | 214 (1,3%) | 427,15 (309,51) | 22 (0,1%) | `1,05 → 0,49` | `0,5526 → 0,6994` | `0,6181 → 0,7325` |
-| Szerokość pasma [Hz] | 317,62 (272,48) | 0 (0,0%) | 372,44 (251,12) | 0 (0,0%) | `0,05 → -0,23` | `0,7980 → 0,8271` | `0,7408 → 0,7249` |
-| Częstotliwość spadkowa [Hz] | 490,95 (558,01) | 0 (0,0%) | 776,18 (662,40) | 0 (0,0%) | `0,69 → 0,22` | `0,6323 → 0,7524` | `0,6810 → 0,7348` |
-| Płaskość widma (SFM) | 0,0048 (0,0320) | 1 492 (8,8%) | 0,0284 (0,0658) | 637 (3,7%) | `2,54 → 1,76` | `0,3886 → 0,4565` | `0,7442 → 0,7300` |
+| Współczynnik szczytu (CF) | 22,49 (31,96) | 895 (5,3%) | **10,45 (3,61)** | **14 (0,1%)** | **`1,85 → +0,09`** | `0,3766 → 0,3611` | **`0,5444 → 0,3661`** |
+| Centroid widmowy [Hz] | 249,17 (217,80) | 214 (1,3%) | 420,05 (318,61) | 20 (0,1%) | `1,05 → 0,48` | `0,5526 → 0,7042` | `0,6181 → 0,7336` |
+| Szerokość pasma [Hz] | 317,62 (272,48) | 0 (0,0%) | 363,32 (271,77) | 0 (0,0%) | `0,05 → -0,22` | `0,7980 → 0,8407` | `0,7408 → 0,7191` |
+| Częstotliwość spadkowa [Hz] | 490,95 (558,01) | 0 (0,0%) | 758,85 (673,85) | 0 (0,0%) | `0,69 → 0,23` | `0,6323 → 0,7530` | `0,6810 → 0,7337` |
+| Płaskość widma (SFM) | 0,0048 (0,0320) | 1 492 (8,8%) | 0,0259 (0,0635) | 617 (3,6%) | `2,54 → 1,82` | `0,3886 → 0,4438` | `0,7442 → 0,7351` |
 
-### D. Mediana RMS według sprzętu nagrywającego i redukcja efektu Simpsona
+### D. Mediana RMS według sprzętu nagrywającego i redukcja efektu Simpsona (`soft band rms`)
 
 | Urządzenie (`recording_equipment`) | $n$ | Udział [%] | Mediana `< 80 Hz` | Mediana RMS PRZED (IQR) | Mediana RMS PO (IQR) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `AKG C417L Microphone` (ICBHI) | 646 | 3,80% | 93,40% | 0,1812 (0,1814) | 0,1526 (0,0307) |
-| `WelchAllyn Meditron` (ICBHI) | 127 | 0,75% | 98,61% | 0,0766 (0,2002) | 0,1797 (0,0352) |
-| `3M Littmann Classic II SE` (ICBHI) | 87 | 0,51% | 98,57% | 0,0764 (0,1019) | 0,1488 (0,0268) |
-| `HF-Type-1 Device` (HF_Lung) | 5 261 | 30,91% | 60,61% | 0,0256 (0,0307) | 0,1891 (0,0456) |
-| `3M Littmann 3200` (HF_Lung + ICBHI) | 4 564 | 26,81% | 17,45% | 0,0138 (0,0126) | 0,1828 (0,0444) |
-| `Yunting Model II` (SPRSound) | 6 337 | 37,23% | 2,87% | 0,0084 (0,0105) | 0,1417 (0,0234) |
+| `AKG C417L Microphone` (ICBHI) | 646 | 3,80% | 93,40% | 0,1812 (0,1814) | 0,0776 (0,0183) |
+| `WelchAllyn Meditron` (ICBHI) | 127 | 0,75% | 98,61% | 0,0766 (0,2002) | 0,0951 (0,0209) |
+| `3M Littmann Classic II SE` (ICBHI) | 87 | 0,51% | 98,57% | 0,0764 (0,1019) | 0,0760 (0,0154) |
+| `HF-Type-1 Device` (HF_Lung) | 5 261 | 30,91% | 60,61% | 0,0256 (0,0307) | 0,1011 (0,0333) |
+| `3M Littmann 3200` (HF_Lung + ICBHI) | 4 564 | 26,81% | 17,45% | 0,0138 (0,0126) | 0,0997 (0,0313) |
+| `Yunting Model II` (SPRSound) | 6 337 | 37,23% | 2,87% | 0,0084 (0,0105) | 0,0773 (0,0176) |
 | **Rozpiętość median (max / min)** | — | — | **34,4×** | **21,57×** | **1,33×** |
 
 ### E. Kluczowe testy kontyngencji i audyt podziału `train/test` (`13 229` vs `3 793`)

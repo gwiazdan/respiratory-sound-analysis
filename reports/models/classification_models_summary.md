@@ -2,7 +2,7 @@
 
 > **Własność SSOT w pracy inżynierskiej (`ownership-matrix.md`):** Rozdział 4 (`ch:modele`, `tekst/modele/modele.tex`) — dobór i uzasadnienie architektur, formalne definicje metryk, protokół treningu/strojenia, zestawienie eksperymentów i ablacji (w tym wpływ odszumiania z `\ref{sec:odszumianie}`), analiza domenowa i porównanie z SOTA (`\ref{tab:sota_models_with_volumes}`).  
 > **Granice SSOT (czego NIE powtarzać w Rozdz. 4):** opisy surowych baz (`\ref{ch:zbiory}`), harmonizacja etykiet (`\ref{sec:ujednolicenie}`), strategia podziału danych (`\ref{sec:podzial}`), algorytm normalizacji pasmowej (`\ref{sec:normalizacja}`), EDA ujednoliconego korpusu (`\ref{sec:eda_jednolity}`), ekstrakcja 51 cech (`\ref{sec:cechy}`), architektury i trening odszumiaczy (`\ref{sec:odszumianie}`).  
-> **Źródła kodu i eksperymentów:** [`src/classification/`](../../src/classification/), [`notebooks/07_classical_classification.ipynb`](../../notebooks/07_classical_classification.ipynb) – [`notebooks/13_classification_summary.ipynb`](../../notebooks/13_classification_summary.ipynb).
+> **Źródła kodu i eksperymentów:** [`src/classification/`](../../src/classification/), [`src/wavelets.py`](../../src/wavelets.py), [`notebooks/07_classical_classification.ipynb`](../../notebooks/07_classical_classification.ipynb), [`notebooks/07b_normalization_wavelets_experiment.ipynb`](../../notebooks/07b_normalization_wavelets_experiment.ipynb) – [`notebooks/14_audio_jepa_classification.ipynb`](../../notebooks/14_audio_jepa_classification.ipynb).
 
 ---
 
@@ -10,7 +10,7 @@
 
 Wszystkie klasyfikatory w notatnikach `07–13` oceniono na **identycznym podziale nagrań**, tych samych etykietach i za pomocą jednej biblioteki ewaluacyjnej:
 
-- **Zadanie:** dwuklasowa klasyfikacja wieloetykietowa na poziomie całego nagrania — wykrywanie obecności **trzeszczeń (`crackles`)** oraz **świstów ze świstem krtaniowym (`wheezes`)** (dwa niezależne wyjścia binarne z `BCEWithLogitsLoss` ważoną `pos_weight` lub `class_weight="balanced"` w modelach klasycznych).
+- **Zadanie:** wieloetykietowa klasyfikacja na poziomie całego nagrania — wykrywanie obecności **trzeszczeń (`crackles`)**, **świstów ze świstem krtaniowym (`wheezes`)** oraz (w zaktualizowanym potoku `07 / 07b / 14`) **furczeń (`rhonchi`**, ze strukturalnym brakiem `NA` w `ICBHI` maskowanym w funkcji straty i ewaluacji). Historyczny przebieg sieci `08–12` oceniano dla dwóch klas (`crackles`, `wheezes`).
 - **Podział zbioru (`n = 17 022` nagrań, rozłączny względem pacjentów / sesji wg `\ref{sec:podzial}`):**
 
 | Baza źródłowa | `train` ($n$) | `val` ($n$) | `test` ($n$) | `crackles` (`train / val / test`) | `wheezes` (`train / val / test`) |
@@ -33,7 +33,7 @@ Wszystkie klasyfikatory w notatnikach `07–13` oceniono na **identycznym podzia
 
 | Notatnik | Model / Rodzina | Parametry | Wejście i normalizacja | Rozdzielczość czasowa | Głowica / agregacja | Trening i strojenie |
 | :---: | :--- | :---: | :--- | :---: | :--- | :--- |
-| **07** | **Klasyczne ML** (LR, SVM RBF, RF, HistGradientBoosting) | — | 51 cech globalnych z `4 kHz` (`_raw`, bez `AudioPreprocessor`); `StandardScaler` dla LR/SVM | całe nagranie (statystyki) | osobny klasyfikator binarny / klasę | siatka hiperparametrów na `val`: LR `C=10 / 0,1`, SVM `C=3`, RF `min_samples_leaf=1`, GB `max_leaf_nodes=63` |
+| **07** | **Klasyczne ML** (LR+PCA, SVM RBF+PCA, RF+PCA, HistGradientBoosting) | — | **126 cech** z `4 kHz` po `AudioPreprocessor` (`soft band rms`): `51` globalnych + `20` krótkoczasowych `32 ms` + **`55` falkowych DWT/WPD (`db4`)**; `StandardScaler + PCA (0,90/0,95/0,99)` dla LR/SVM/RF, surowe 126 dla GB | całe nagranie (globalne + krótkoczasowe + wielorozdzielcze falki) | osobny klasyfikator binarny / klasę (`crackles`, `wheezes`, `rhonchi`) | siatka na `val`: LR `C=10/0,1`, `pca=0,99` (`69` PC); SVM `C=3`, `pca=0,99`; RF `leaf=1`, `pca=0,90/0,99`; GB `max_leaf_nodes=63/63/15` |
 | **08** | **mel-CNN** (CNN od zera) | **1,17 M** (`1 173 668`) | `4 kHz`, 48-pasmowy log-Mel (`50–2000 Hz`, okno `64 ms`, hop `10 ms`), Z-score per nagranie + `SpecAugment` | `10 ms` wej. → **`80 ms`** po 3× `AvgPool(2,2)` | per-class `attention` pooling (`Conv1d`) | 4 bloki VGG (`32→64→128→256`), dropout `0,3`, `30` epok, batch `32`, AdamW + OneCycle (`lr=1e-3`), wycinki `15 s`, ok. `10 min/ziarno` |
 | **09** | **CRNN (BiLSTM)** (CNN od zera + kontekst) | **1,57 M** (`1 568 932`) | jak `mel-CNN` | **`80 ms`** + kontekst całego nagrania (`BiLSTM`, 1 warstwa, `128` hidden/kier.) | per-class `attention` pooling | jak `mel-CNN`, ok. `13,5 min/ziarno` (najlepsze epoki późne: `22–30`) |
 | **10** | **BEATs** (transformer AudioSet-2M, SSL) | **90,3 M** | `4→16 kHz`, `normalise_rms(0,05)`, 128-pasm. Kaldi fbank, fragmenty `10 s`, łaty `16×16` | **`160 ms`** (`768-d`) | zamrożony: `attention` i `class_specific` (Top-K 10% dla crackles); douczany: `attention` (`val` `90,12` vs `89,92`) | zamrożony: MLP `768→256`, `30` epok, `lr=1e-3`; douczany: `15` epok, batch `16`, enkoder `lr=5e-5`, głowica `1e-3`, `SpecAugment`, 3 ziarna |
@@ -49,10 +49,11 @@ Wszystkie klasyfikatory w notatnikach `07–13` oceniono na **identycznym podzia
 
 | Model | Rodzina | Ziarna | Crackles AUC śr. ± SD | **Crackles zesp. AUC** | Crackles Se / Sp | Crackles ICBHI / F1 | Wheezes AUC śr. ± SD | **Wheezes zesp. AUC** | Wheezes Se / Sp | Wheezes ICBHI / F1 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Regresja logistyczna (07) | klasyczny ML | 1 | 66,0 | 66,0 | 36,1 / 84,3 | 60,2 / 37,2 | 62,8 | 62,8 | 45,1 / 70,0 | 57,6 / 31,4 |
-| SVM (RBF) (07) | klasyczny ML | 1 | 66,7 | 66,7 | 67,4 / 57,9 | 62,6 / 41,8 | 64,1 | 64,1 | 26,0 / 83,4 | 54,7 / 25,3 |
-| Las losowy (07) | klasyczny ML | 5 | 70,2 ± 0,3 | 70,4 | 51,8 / 75,6 | 63,7 / 42,8 | 66,0 ± 0,1 | 66,0 | 31,2 / 80,6 | 55,9 / 27,9 |
-| **Gradient boosting** (07, najlepszy na `val`: `77,1`) | klasyczny ML | 1 | 70,3 | 70,3 | 53,4 / 73,4 | 63,4 / 42,5 | 66,7 | 66,7 | 21,9 / 86,2 | 54,0 / 23,3 |
+| Regresja logistyczna + PCA (07, 126 cech, `db4`) | klasyczny ML | 1 | 67,3 | 67,3 | 62,1 / 63,7 | 62,9 / 41,9 | 68,6 | 68,6 | 30,2 / 85,5 | 57,8 / 30,3 |
+| SVM (RBF) + PCA (07, 126 cech, `db4`) | klasyczny ML | 1 | 72,9 | 72,9 | 60,2 / 70,9 | 65,6 / 45,0 | 72,7 | 72,7 | 44,4 / 84,5 | 64,5 / 40,7 |
+| Las losowy + PCA (07, 126 cech, `db4`) | klasyczny ML | 5 | 67,2 ± 0,1 | 67,4 | 55,9 / 68,1 | 62,0 / 40,8 | 70,1 ± 0,2 | 70,2 | 40,4 / 80,7 | 60,6 / 34,8 |
+| **Gradient boosting** (07, 126 cech `db4`, bez PCA; najlepszy na `val`: `85,2`) | klasyczny ML | 1 | **73,4** | **73,4** | 76,0 / 57,1 | **66,6 / 45,5** | **75,9** | **75,9** | 32,1 / 91,0 | 61,5 / 36,6 |
+| *Historyczny baseline 07: GB (51 cech `_raw`, bez falek/preproc.)* | *klasyczny ML* | *1* | *70,3* | *70,3* | *53,4 / 73,4* | *63,4 / 42,5* | *66,7* | *66,7* | *21,9 / 86,2* | *54,0 / 23,3* |
 | **mel-CNN** (08) | CNN od zera | 5 | 82,5 ± 0,6 | **84,1** | 65,5 / 85,3 | **75,4** / **59,6** | 85,2 ± 0,6 | 86,7 | 71,0 / 87,8 | 79,4 / 61,9 |
 | **CRNN (BiLSTM)** (09) | CNN od zera | 5 | 82,3 ± 0,5 | 83,5 | 71,6 / 79,2 | **75,4** / 57,6 | 87,1 ± 1,3 | 88,6 | 69,1 / 89,4 | 79,3 / 63,0 |
 | BEATs zamrożony (`attention`, 10) | AudioSet SSL | 5 | 79,9 ± 1,2 | 81,0 | 60,7 / 82,5 | 71,6 / 53,9 | 91,4 ± 0,4 | 92,0 | 70,1 / 92,6 | 81,3 / 68,2 |
@@ -67,11 +68,29 @@ Wszystkie klasyfikatory w notatnikach `07–13` oceniono na **identycznym podzia
 
 *Uwaga dodatkowa (notatnik 11–12):* `Fuzja mel-CNN + ATST` osiągnęła `83,9 / 90,7`, natomiast `Fuzja mel-CNN + BEATs + OPERA` `83,8 / 91,9` (waga OPERA na `val` wynosiła jedynie `0,05` dla trzeszczeń i `0,00` dla świstów).
 
+### 3.1a. Ewolucja i ablacja modeli klasycznych (`07` i `07b`: cechy, falki DWT/WPD, PCA i `rhonchi`)
+
+W notatnikach [`07_classical_classification.ipynb`](../../notebooks/07_classical_classification.ipynb) oraz [`07b_normalization_wavelets_experiment.ipynb`](../../notebooks/07b_normalization_wavelets_experiment.ipynb) przeprowadzono pełną ablację reprezentacji klasycznej na wszystkich 3 klasach (`crackles`, `wheezes`, `rhonchi` — maskowane `NA` dla `ICBHI`):
+
+| Wariant klasyczny (`band_rms_soft`) | Model | `crackles` AUC | `wheezes` AUC | `rhonchi` AUC | Śr. test AUC | Śr. ICBHI | Uwaga |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| Historyczne `51` cech `_raw` | Gradient boosting | 70,3 | 66,7 | — | — | — | Stary punkt odniesienia (`HF wheezes` `49,9%`) |
+| `71` cech (`+20` krótkoczasowych `32 ms`) | Las losowy / GB | 72,6 / 72,5 | 71,8 / 72,6 | 69,6 / 63,0 | 71,34 / 69,35 | 60,6 / 61,6 | Znaczna poprawa `wheezes` (`+5,9 pp` w GB) |
+| `55` cech wyłącznie falkowych (`db4`) | RF / Regresja log. | 67,1 / 63,3 | 69,3 / 71,3 | **74,4 / 74,9** | 70,23 / 69,86 | 61,1 / 62,1 | Najwyższe `rhonchi`, 2× mniejsza luka `val→test` |
+| `126` cech (`71 + 55 db4`) bez PCA | **Las losowy** / GB / SVM | 72,5 / 73,4 / **73,7** | 72,4 / **75,9** / 74,3 | **72,8** / 67,1 / 62,5 | **72,54** / 72,11 / 70,15 | 61,2 / 62,4 / 63,4 | Istotny zysk falek w każdym modelu (`+1,2` do `+4,1 pp`) |
+| `126` cech (`71 + 55 sym5`) bez PCA | Gradient boosting | **73,8** | 75,0 | 67,5 | 72,09 | **64,0** | Potwierdzona niezależność od wyboru falki matki |
+| **Kanoniczny `07` (`126` cech `db4`, PCA dla LR/SVM/RF, bez PCA dla GB)** | **GB** / SVM+PCA / LR+PCA / RF+PCA | **73,4** / 72,9 / 67,3 / 67,4 | **75,9** / 72,7 / 68,6 / 70,2 | 67,1 / 63,3 / **71,5** / 69,1 | **72,11** / 69,62 / 69,11 / 68,90 | **62,4** / **63,6** / 60,2 / 60,3 | **GB wygrywa zarówno na `val` (`85,2%`), jak i na `test` (`72,1%`)** |
+
+**Kluczowe wnioski z `07 / 07b`:**
+- **Cechy falkowe (`WaveletFeatureExtractor`, `db4`/`sym5`)** istotnie podniosły jakość wszystkich 4 modeli klasycznych względem 71 cech (`GB`: `wheezes +3,26 pp*`, `rhonchi +4,11 pp*`; `SVM`: wszystkie 3 klasy istotnie na plus; `LR`: `rhonchi +6,66 pp*`) oraz wyprowadziły detekcję świstów w `HF_Lung` daleko ponad poziom losowy (`49,9%` na 51 cechach → `59,3%` na 71 cechach → **`65,5%`** w `GB` na 126 cechach; z `agc_soft` i `SVM` aż `68,0%`).
+- **Wpływ PCA:** dla `LR` i `SVM` redukcja `126 → 69` składowych (`99%` wariancji) lekko poprawiła `rhonchi` (`+0,42` / `+0,78 pp*`) kosztem `-0,6` do `-1,6 pp` na `crackles`/`wheezes`, natomiast dla `Lasu losowego` ortogonalny obrót PCA wyraźnie zaszkodził (`-2,2` do `-5,1 pp*` względem RF bez PCA `72,54%`), bo niszczy ostre progi podziału na pojedynczych detektorach impulsowych.
+
 ### 3.2. Wyniki w rozbiciu na bazy źródłowe (AUC zespołu [%], nagrania oryginalne)
 
 | Model | Crackles `HF_Lung` ($n=1956$) | Crackles `ICBHI` ($n=243$) | Crackles `SPRSound` ($n=1594$) | Wheezes `HF_Lung` ($n=1956$) | Wheezes `ICBHI` ($n=243$) | Wheezes `SPRSound` ($n=1594$) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Cechy ręczne + Gradient boosting | 67,0 | 62,0 | 73,1 | 49,9 | 53,3 | 80,1 |
+| Cechy ręczne + falki + Gradient boosting (07, 126 cech) | 70,1 | 58,8 | 77,7 | 65,5 | 74,0 | 83,7 |
+| *Historyczny baseline 07: GB (51 cech `_raw`)* | *67,0* | *62,0* | *73,1* | *49,9* | *53,3* | *80,1* |
 | **mel-CNN** | **81,5** | 61,1 | 87,7 | 83,8 | 84,1 | 90,4 |
 | CRNN (BiLSTM) | 79,6 | 62,6 | 88,5 | 86,4 | 83,1 | 90,3 |
 | BEATs zamrożony (`attention`) | 78,2 | 59,1 | 89,0 | 91,7 | 87,0 | 92,0 |
@@ -143,7 +162,7 @@ Odszumiacze trenowane wyłącznie na zbiorze uczącym (szczegóły w [`../prepro
 
 ## 6. Synteza wniosków badawczych i ograniczeń (wsad do Rozdz. 4 `ch:modele` i Rozdz. 5 `ch:podsumowanie`)
 
-1. **Konieczność reprezentacji czasowo-częstotliwościowej:** globalne statystyki 51 cech całego nagrania (`70,3 / 66,7%` AUC) przegrywają z każdą siecią spektrogramową (poza OPERA-CT) o `10–25 pp`, ponieważ krótkotrwałe zdarzenia oddechowe ulegają rozmyciu przy uśrednianiu po 15–20 s.
+1. **Konieczność reprezentacji czasowo-częstotliwościowej (mimo istotnego postępu cech falkowych):** wzbogacenie cech klasycznych o 20 deskryptorów krótkoczasowych i 55 cech falkowych DWT/WPD podniosło najlepszy model klasyczny (`Gradient boosting` na 126 cechach) z `70,3 / 66,7%` aż do **`73,4 / 75,9%` AUC** (`rhonchi`: `67,1%` w GB, `71,5%` w LR+PCA) i wyprowadziło `HF_Lung wheezes` z poziomu losowego (`49,9% → 65,5%`). Nadal jednak traci on **`10,7 pp`** do `mel-CNN` na trzeszczeniach (`84,1%`) i **`16,2 pp`** do `BEATs` na świstach (`92,1%`), ponieważ agregacja po 15–20 s nagrania nie zastępuje lokalizacji czasowo-częstotliwościowej w spektrogramie.
 2. **Komplementarność architektur według charakteru fizycznego szmeru:**
    - **Trzeszczenia (impulsowe, krótkie):** wygrywają lekkie sieci splotowe uczone od zera na `4 kHz` (`mel-CNN` `84,1%`, `CRNN` `83,5%` — nieodróżnialne statystycznie); wszystkie transformery AudioSet przegrywają istotnie o `1,7–3,9 pp`, choć 4× gęstsza ramka (`ATST-Frame` `40 ms` + głowica Top-K) częściowo zmniejsza stratę.
    - **Świsty (tonalne, długotrwałe):** wygrywają wielkoskalowe transformery z AudioSet (`BEATs` `92,1%`, `ATST-Frame` `91,5%`, o `4,4–5,4 pp` lepiej od `mel-CNN`). Dodanie warstwy `BiLSTM` w `CRNN` daje `+1,9 pp` względem `mel-CNN`, ale nie domyka luki do transformerów.

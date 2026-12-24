@@ -37,6 +37,7 @@ class DataFrameTransformer(Protocol):
 
 SchemaTransformer = DataFrameTransformer | Callable[[pd.DataFrame], pd.DataFrame]
 AudioProcessor = Callable[[np.ndarray], np.ndarray]
+FeatureExtractor = Callable[[np.ndarray, int], dict[str, float]]
 type Record = int | np.integer | pd.Series | dict[str, object]
 
 
@@ -113,6 +114,7 @@ def _extract_recording_features(
     feature_sample_rate: int,
     audio_preprocessor: AudioProcessor | None,
     audio_dir: Path | None = None,
+    extra_feature_extractor: FeatureExtractor | None = None,
 ) -> dict[str, object]:
     if audio_dir is None:
         full_audio, sample_rate = _load_feature_audio(
@@ -131,13 +133,19 @@ def _extract_recording_features(
         sample_rate = feature_sample_rate
     if len(full_audio) < 128:
         return {"index": index}
-    return _extract_audio_features(full_audio, sample_rate, index)
+    return _extract_audio_features(
+        full_audio,
+        sample_rate,
+        index,
+        extra_feature_extractor=extra_feature_extractor,
+    )
 
 
 def _extract_audio_features(
     audio: np.ndarray,
     sample_rate: int,
     index: object,
+    extra_feature_extractor: FeatureExtractor | None = None,
 ) -> dict[str, object]:
     n_fft = max(64, min(2048, 2 ** int(np.floor(np.log2(len(audio))))))
     hop_length = max(1, n_fft // 4)
@@ -200,6 +208,8 @@ def _extract_audio_features(
         features[f"mfcc_{coefficient}_std"] = float(np.std(values))
 
     features.update(_extract_transient_and_band_features(audio, sample_rate))
+    if extra_feature_extractor is not None:
+        features.update(extra_feature_extractor(audio, sample_rate))
     return features
 
 
@@ -419,13 +429,22 @@ class MultiDatasetPipelineBuilder:
         n_jobs: int = -1,
         audio_preprocessor: AudioProcessor | None = None,
         audio_dir: str | Path | None = None,
+        extra_feature_extractor: FeatureExtractor | None = None,
     ) -> pd.DataFrame:
         """Build the complete dataset and append cached audio features.
 
         ``audio_dir`` reads already processed recordings (e.g. denoised ones, see
         :func:`processed_audio_path`) instead of the original ``.wav`` files.
+        ``extra_feature_extractor`` optionally appends additional recording-level
+        features (e.g. wavelet features) without invalidating existing caches when ``None``.
         """
-        cache_key = self._feature_cache_key(split, random_state, audio_preprocessor, audio_dir)
+        cache_key = self._feature_cache_key(
+            split,
+            random_state,
+            audio_preprocessor,
+            audio_dir,
+            extra_feature_extractor,
+        )
         if (
             self.cache_path is not None
             and not force_recompute
@@ -447,6 +466,7 @@ class MultiDatasetPipelineBuilder:
             n_jobs=n_jobs,
             audio_preprocessor=audio_preprocessor,
             audio_dir=audio_dir,
+            extra_feature_extractor=extra_feature_extractor,
         )
         result = pd.concat([train_df, test_df], ignore_index=True)
         self._save_cached_dataframe(
@@ -465,6 +485,7 @@ class MultiDatasetPipelineBuilder:
         n_jobs: int = -1,
         audio_preprocessor: AudioProcessor | None = None,
         audio_dir: str | Path | None = None,
+        extra_feature_extractor: FeatureExtractor | None = None,
     ) -> pd.DataFrame:
         """Alias for :meth:`build_dataset_with_features`."""
         return self.build_dataset_with_features(
@@ -474,6 +495,7 @@ class MultiDatasetPipelineBuilder:
             n_jobs,
             audio_preprocessor,
             audio_dir,
+            extra_feature_extractor,
         )
 
     def build_train_test_with_features(
@@ -484,6 +506,7 @@ class MultiDatasetPipelineBuilder:
         n_jobs: int = -1,
         audio_preprocessor: AudioProcessor | None = None,
         audio_dir: str | Path | None = None,
+        extra_feature_extractor: FeatureExtractor | None = None,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Build train/test dataframes and extract features without data leakage."""
         train_df, test_df = self.build_train_test(
@@ -497,6 +520,7 @@ class MultiDatasetPipelineBuilder:
             n_jobs=n_jobs,
             audio_preprocessor=audio_preprocessor,
             audio_dir=Path(audio_dir) if audio_dir is not None else None,
+            extra_feature_extractor=extra_feature_extractor,
         )
         train_features = combined_features.iloc[:train_length].reset_index(drop=True)
         test_features = combined_features.iloc[train_length:].reset_index(drop=True)
@@ -637,6 +661,7 @@ class MultiDatasetPipelineBuilder:
         n_jobs: int,
         audio_preprocessor: AudioProcessor | None,
         audio_dir: Path | None = None,
+        extra_feature_extractor: FeatureExtractor | None = None,
     ) -> pd.DataFrame:
         recordings = self._group_recordings(dataframe)
         grouped_recordings = [
@@ -654,6 +679,7 @@ class MultiDatasetPipelineBuilder:
                     self.FEATURE_SAMPLE_RATE,
                     audio_preprocessor,
                     audio_dir,
+                    extra_feature_extractor,
                 )
                 for wav_path, index in grouped_recordings
             ),
@@ -684,6 +710,7 @@ class MultiDatasetPipelineBuilder:
         random_state: int,
         audio_preprocessor: AudioProcessor | None,
         audio_dir: str | Path | None = None,
+        extra_feature_extractor: FeatureExtractor | None = None,
     ) -> str:
         state: dict[str, object] = {
             "base": self._cache_key(split, random_state),
@@ -693,6 +720,8 @@ class MultiDatasetPipelineBuilder:
         }
         if audio_dir is not None:  # added only when used, so existing cache keys stay valid
             state["audio_dir"] = self._object_state(Path(audio_dir))  # files, sizes, mtimes
+        if extra_feature_extractor is not None:  # added only when used, preserving existing caches
+            state["extra_feature_extractor"] = self._object_state(extra_feature_extractor)
         return self._hash_state(state)
 
     def _builder_state(self) -> dict[str, object]:

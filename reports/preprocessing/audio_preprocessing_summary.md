@@ -1,7 +1,7 @@
 # Zbiorczy raport · Preprocessing audio („podgłaszanie”) i neuronowe odszumianie nagrań
 
 > **Własność SSOT w pracy inżynierskiej (`ownership-matrix.md`):** Rozdział 3 (`ch:preprocessing`, `tekst/03_preprocessing.tex`) — w szczególności `sec:normalizacja` (`04_normalizacja.tex`), `sec:eda_jednolity` (`05_synteza_jednolitego.tex`) oraz `sec:odszumianie` (`08_odszumianie.tex`).  
-> **Źródła kodu i eksperymentów:** [`src/audio.py`](../../src/audio.py), [`src/data_pipeline.py`](../../src/data_pipeline.py), [`src/denoising/`](../../src/denoising/), [`notebooks/04_merge_datasets.ipynb`](../../notebooks/04_merge_datasets.ipynb), [`notebooks/05_denoising_training.ipynb`](../../notebooks/05_denoising_training.ipynb), [`notebooks/06_denoising_evaluation.ipynb`](../../notebooks/06_denoising_evaluation.ipynb).  
+> **Źródła kodu i eksperymentów:** [`src/audio.py`](../../src/audio.py), [`src/wavelets.py`](../../src/wavelets.py), [`src/data_pipeline.py`](../../src/data_pipeline.py), [`src/denoising/`](../../src/denoising/), [`notebooks/04_merge_datasets.ipynb`](../../notebooks/04_merge_datasets.ipynb), [`notebooks/05_denoising_training.ipynb`](../../notebooks/05_denoising_training.ipynb), [`notebooks/06_denoising_evaluation.ipynb`](../../notebooks/06_denoising_evaluation.ipynb), [`notebooks/07b_normalization_wavelets_experiment.ipynb`](../../notebooks/07b_normalization_wavelets_experiment.ipynb).  
 > **Powiązane raporty:** [`../eda/00_cross_dataset_comparison.md`](../eda/00_cross_dataset_comparison.md) (surowe bazy — Rozdz. 2), [`../eda/04_merged_summary.md`](../eda/04_merged_summary.md) (EDA zbioru ujednoliconego — Rozdz. 3), [`../models/classification_models_summary.md`](../models/classification_models_summary.md) (klasyfikatory i wpływ odszumiania — Rozdz. 4).
 
 ---
@@ -16,28 +16,30 @@ Szczegółowa diagnoza surowych zbiorów należy do Rozdziału 2 (`ch:zbiory`: `
 2. **34-krotna rozbieżność energii podakustycznej `< 80 Hz`:** od **`2,87%`** w `Yunting Model II` (wbudowany filtr sprzętowy) i **`17,45%`** w `3M Littmann 3200`, przez **`60,61%`** w `HF-Type-1`, aż po **`93,40%–98,61%`** w przetwornikach ICBHI (`AKG C417L`, `Littmann Classic II SE`, `Meditron`). W ICBHI dodatkowo `29` nagrań ma istotną składową stałą (`|DC| > 0,01`, maks. `0,1901`).
 3. **21,6-krotna rozpiętość surowego RMS i wysoka impulsowość:** mediana surowego RMS waha się od `0,0084` (`Yunting Model II`) do `0,1812` (`AKG C417L`). Jednocześnie `16,41%` nagrań (`2 793 / 17 022`, w tym `56,74%` ICBHI i `100%` `Litt3200` w ICBHI) zawiera przesterowanie (`|x| ≥ 0,99`), a SPRSound ma bardzo wysoki współczynnik szczytu (mediana `CF = 47,82`). Wyklucza to naiwną normalizację szczytową (*peak normalization*) oraz pełnopasmową normalizację RMS.
 
-### 1.2. Algorytm estymacji wzmocnienia w ograniczonym paśmie (*limited-band gain estimation*)
+### 1.2. Algorytm estymacji wzmocnienia w ograniczonym paśmie i gładkiego limitowania (`soft band rms`)
 
-Zaimplementowany w [`src/audio.py`](../../src/audio.py) moduł `AudioPreprocessor(sr=4000, f_hp=80.0, f_low=100.0, f_high=400.0, target_rms=0.1, frame_ms=50.0)` wykonuje kolejno:
+Zaimplementowany w [`src/audio.py`](../../src/audio.py) kanoniczny moduł `default_preprocessor()` (`AudioPreprocessor(sr=4000, f_hp=80.0, f_low=100.0, f_high=400.0, target_rms=0.05, frame_ms=50.0, soft_knee=0.3, ceiling=0.99, max_gain=1e4)`) wykonuje kolejno:
 
 1. **Filtracja górnoprzepustowa (bez przesunięcia fazowego):** dwukierunkowy filtr Butterwortha 4. rzędu (`sosfiltfilt`) przy $f_{\text{hp}} = 80\text{ Hz}$ → sygnał oczyszczony $x_{\text{hp}}$ (usuwa składową stałą, tony serca i artefakty ruchowe).
 2. **Ekstrakcja pasma referencyjnego szmeru pęcherzykowego:** filtr pasmowoprzepustowy Butterwortha 4. rzędu (`sosfiltfilt`) w zakresie **`100–400 Hz`** → sygnał pomocniczy $x_{\text{band}}$.
 3. **Odporna estymacja poziomu bazowego w ramkach `50 ms` (`200` próbek):** dla każdej niepokrywającej się ramki wyznaczane jest $\text{RMS}_m$, a referencyjny poziom $\text{RMS}_{\text{band}}$ to średnia z ramek leżących wyłącznie między **30. a 85. percentylem** ($P_{30} \le \text{RMS}_m \le P_{85}$), co odrzuca zarówno pauzy ciszy, jak i krótkotrwałe artefakty impulsowe.
-4. **Skalowanie i zabezpieczenie przed przesterowaniem:**
-   $$g = \frac{0{,}1}{\text{RMS}_{\text{band}} + 10^{-12}}, \qquad \tilde{x}_n = \operatorname{clip}\!\left(g \cdot x_{\text{hp}, n},\; -0{,}99,\; 0{,}99\right).$$
+4. **Skalowanie do `target_rms = 0,05` i gładki limiter $C^1$ `tanh` (`soft_knee = 0,3 → ceiling = 0,99`) zamiast twardego obcinania (`clip`):**
+   $$g = \min\!\left(\frac{0{,}05}{\text{RMS}_{\text{band}} + 10^{-12}},\; 10^{4}\right), \qquad u_n = g \cdot x_{\text{hp}, n},$$
+   $$\tilde{x}_n = \begin{cases} u_n, & |u_n| \le 0{,}3, \\[4pt] \operatorname{sgn}(u_n)\!\left(0{,}3 + 0{,}69\,\tanh\!\left(\dfrac{|u_n| - 0{,}3}{0{,}69}\right)\right), & |u_n| > 0{,}3. \end{cases}$$
+   Obniżenie poziomu roboczego z historycznego `0,1` do `0,05` oraz zastąpienie twardego obcinania (`clip`) gładką kompresją `tanh` powyżej kolana `0,3` daje ponad `15 dB` liniowego zapasu i zachowuje monotoniczną amplitudę krótkich impulsów trzeszczeń (*fine / coarse crackles*) bez ostrych zniekształceń harmonicznych.
 
-### 1.3. Ilościowa ewaluacja „podgłaszania” przed vs po (`n = 17 022`)
+### 1.3. Ilościowa ewaluacja `soft band rms` przed vs po (`n = 17 022`)
 
 #### A. Wyrównanie wartości skutecznej RMS między przetwornikami
 
 | Przetwornik (`recording_equipment`) | $n$ | Udział | Mediana `< 80 Hz` | Mediana RMS PRZED (IQR) | Mediana RMS PO (IQR) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `AKG C417L Microphone` (ICBHI) | 646 | 3,80% | 93,40% | 0,1812 (0,1814) | 0,1526 (0,0307) |
-| `Welch Allyn Meditron` (ICBHI) | 127 | 0,75% | 98,61% | 0,0766 (0,2002) | 0,1797 (0,0352) |
-| `3M Littmann Classic II SE` (ICBHI) | 87 | 0,51% | 98,57% | 0,0764 (0,1019) | 0,1488 (0,0268) |
-| `HF-Type-1 Device` (HF_Lung_V1) | 5 261 | 30,91% | 60,61% | 0,0256 (0,0307) | 0,1891 (0,0456) |
-| `3M Littmann 3200` (HF_Lung + ICBHI) | 4 564 | 26,81% | 17,45% | 0,0138 (0,0126) | 0,1828 (0,0444) |
-| `Yunting Model II` (SPRSound) | 6 337 | 37,23% | 2,87% | 0,0084 (0,0105) | 0,1417 (0,0234) |
+| `AKG C417L Microphone` (ICBHI) | 646 | 3,80% | 93,40% | 0,1812 (0,1814) | 0,0776 (0,0183) |
+| `Welch Allyn Meditron` (ICBHI) | 127 | 0,75% | 98,61% | 0,0766 (0,2002) | 0,0951 (0,0209) |
+| `3M Littmann Classic II SE` (ICBHI) | 87 | 0,51% | 98,57% | 0,0764 (0,1019) | 0,0760 (0,0154) |
+| `HF-Type-1 Device` (HF_Lung_V1) | 5 261 | 30,91% | 60,61% | 0,0256 (0,0307) | 0,1011 (0,0333) |
+| `3M Littmann 3200` (HF_Lung + ICBHI) | 4 564 | 26,81% | 17,45% | 0,0138 (0,0126) | 0,0997 (0,0313) |
+| `Yunting Model II` (SPRSound) | 6 337 | 37,23% | 2,87% | 0,0084 (0,0105) | 0,0773 (0,0176) |
 | **Rozpiętość median ($\max / \min$)** | — | — | **34,4×** | **21,57×** | **1,33×** |
 
 Na profilach gęstości widmowej mocy (PSD) w paśmie `100–400 Hz` rozrzut między urządzeniami (ponad **`30 dB`** na surowym sygnale między `AKG C417L` a `Yunting Model II`) ulega zbieżności po `AudioPreprocessor`, przy zachowaniu struktury widmowej powyżej `400 Hz` (`reports/figures/04_merged/psd_equipment_raw_vs_preprocessed.pdf`, `waveform_mel_before_after.pdf`).
@@ -46,43 +48,53 @@ Na profilach gęstości widmowej mocy (PSD) w paśmie `100–400 Hz` rozrzut mi�
 
 | Deskryptor (4 kHz, $n = 17\,022$) | Mediana PRZED (IQR) | Mediana PO (IQR) | Odstające IQR (`przed → po`) | Skośność (`przed → po`) | $\eta^2$ sprzęt (`przed → po`) | $\varepsilon^2$ sprzęt (`przed → po`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Wartość skuteczna (RMS)** | 0,0145 (0,0204) | **0,1652 (0,0507)** | `10,4% → 1,5%` | `5,10 → 1,98` | **`0,5109 → 0,3192`** | `0,3436 → 0,4285` |
-| **Współczynnik szczytu (CF)** | 22,49 (31,96) | **5,99 (1,80)** | `5,3% → 0,2%` | **`1,85 → -0,03`** | `0,3766 → 0,4113` | **`0,5444 → 0,4305`** |
+| **Wartość skuteczna (RMS)** | 0,0145 (0,0204) | **0,0891 (0,0309)** | `10,4% → 3,2%` | `5,10 → 1,82` | **`0,5109 → 0,2214`** | **`0,3436 → 0,2934`** |
+| **Współczynnik szczytu (CF)** | 22,49 (31,96) | **10,45 (3,61)** | `5,3% → 0,1%` | **`1,85 → +0,09`** | `0,3766 → 0,3611` | **`0,5444 → 0,3661`** |
 | Wskaźnik przejść przez zero (ZCR) | 0,0830 (0,0503) | 0,1441 (0,1218) | `7,5% → 1,9%` | `2,18 → 1,25` | `0,3575 → 0,5641` | `0,4042 → 0,7098` |
-| Centroid widmowy [Hz] | 249,17 (217,80) | 427,15 (309,51) | `1,3% → 0,1%` | `1,05 → 0,49` | `0,5526 → 0,6994` | `0,6181 → 0,7325` |
-| Szerokość pasma [Hz] | 317,62 (272,48) | 372,44 (251,12) | `0,0% → 0,0%` | `0,05 → -0,23` | `0,7980 → 0,8271` | `0,7408 → 0,7249` |
-| Spadek widmowy 85% [Hz] | 490,95 (558,01) | 776,18 (662,40) | `0,0% → 0,0%` | `0,69 → 0,22` | `0,6323 → 0,7524` | `0,6810 → 0,7348` |
-| Płaskość widma (SFM) | 0,0048 (0,0320) | 0,0284 (0,0658) | `8,8% → 3,7%` | `2,54 → 1,76` | `0,3886 → 0,4565` | `0,7442 → 0,7300` |
+| Centroid widmowy [Hz] | 249,17 (217,80) | 420,05 (318,61) | `1,3% → 0,1%` | `1,05 → 0,48` | `0,5526 → 0,7042` | `0,6181 → 0,7336` |
+| Szerokość pasma [Hz] | 317,62 (272,48) | 363,32 (271,77) | `0,0% → 0,0%` | `0,05 → -0,22` | `0,7980 → 0,8407` | `0,7408 → 0,7191` |
+| Spadek widmowy 85% [Hz] | 490,95 (558,01) | 758,85 (673,85) | `0,0% → 0,0%` | `0,69 → 0,23` | `0,6323 → 0,7530` | `0,6810 → 0,7337` |
+| Płaskość widma (SFM) | 0,0048 (0,0320) | 0,0259 (0,0635) | `8,8% → 3,6%` | `2,54 → 1,82` | `0,3886 → 0,4438` | `0,7442 → 0,7351` |
 
-#### C. Redukcja efektu Simpsona (zależność RMS od patologii przed vs po)
+#### C. Redukcja efektu Simpsona (zależność RMS od patologii przed vs po `soft band rms`)
 
-| Zakres analizy | $r_{\text{rb}}$ PRZED | $p$ PRZED | $r_{\text{rb}}$ PO `AudioPreprocessor` | 95% CI PO | $p$ PO | Efekt |
+| Zakres analizy | $r_{\text{rb}}$ PRZED | $p$ PRZED | $r_{\text{rb}}$ PO `soft band rms` | 95% CI PO | $p$ PO | Efekt |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| Cały zbiór scalony (`n = 17 022`) | +0,3844 | `< 0,001` | +0,3152 | `[+0,299; +0,332]` | `< 0,001` | Częściowa redukcja (resztkowy efekt miksu baz) |
-| Tylko **ICBHI 2017** (`n = 920`) | +0,1841 | `< 0,001` | **+0,0192** | `[-0,067; +0,105]` | **0,6406** | **Całkowite zniesienie skrótu głośnościowego** |
-| Tylko **HF_Lung_V1** (`n = 9 765`) | +0,2778 | `< 0,001` | **+0,1418** | `[+0,119; +0,165]` | `< 0,001` | Redukcja blisko 2-krotna |
-| Tylko **SPRSound** (`n = 6 337`) | +0,2027 | `< 0,001` | **+0,1162** | `[+0,084; +0,148]` | `< 0,001` | Redukcja blisko 2-krotna |
+| Cały zbiór scalony (`n = 17 022`) | +0,3844 | `< 0,001` | **+0,2723** | `[+0,256; +0,289]` | `< 0,001` | Wyraźna redukcja (resztkowy efekt miksu baz) |
+| Tylko **ICBHI 2017** (`n = 920`) | +0,1841 | `< 0,001` | **+0,0257** | `[-0,060; +0,112]` | **0,5318** | **Całkowite zniesienie skrótu głośnościowego** |
+| Tylko **HF_Lung_V1** (`n = 9 765`) | +0,2778 | `< 0,001` | **+0,1748** | `[+0,152; +0,198]` | `< 0,001` | Redukcja o ~37% |
+| Tylko **SPRSound** (`n = 6 337`) | +0,2027 | `< 0,001` | **+0,0563** | `[+0,024; +0,088]` | `< 0,001` | **Redukcja 3,6-krotna** |
 
-#### D. Granice normalizacji głośności
+#### D. Granice normalizacji głośności i ablacja 6 metod per-nagranie (`07b_normalization_wavelets_experiment.ipynb`)
 
-Usunięcie wspólnego artefaktu `< 80 Hz` odsłania **resztkową sygnaturę częstotliwościową przetworników powyżej `80 Hz`** ($\varepsilon^2 \in [0{,}710;\; 0{,}735]$ dla cech widmowych i ZCR) — wynikającą m.in. ze sprzętowego tłumienia składowych `> 400 Hz` w stetoskopie `Yunting Model II`. Oznacza to, że wyrównanie poziomu głośności jest warunkiem koniecznym dla cech surowych, lecz niewystarczającym do pełnej niezmienniczości domenowej: modele spektrogramowe wymagają dodatkowej normalizacji per nagranie (np. Z-score) i augmentacji widmowych (*SpecAugment*).
+Usunięcie wspólnego artefaktu `< 80 Hz` odsłania **resztkową sygnaturę częstotliwościową przetworników powyżej `80 Hz`** ($\varepsilon^2 \in [0{,}710;\; 0{,}735]$ dla cech widmowych i ZCR) — wynikającą m.in. ze sprzętowego tłumienia składowych `> 400 Hz` w stetoskopie `Yunting Model II`.
+
+W notatniku eksperymentalnym [`07b_normalization_wavelets_experiment.ipynb`](../../notebooks/07b_normalization_wavelets_experiment.ipynb) porównano 6 ślepych metod normalizacji głośności (wspólny HP `80 Hz`, `target_rms = 0,05`, `soft_knee = 0,3`) zarówno na audycie stetoskopów ($n = 17\,022$), jak i w klasyfikacji klasycznej (`71` cech, `3 793` nagrań testowych):
+
+| Metoda ([`src/audio.py`](../../src/audio.py)) | RMS max/min | RMS $\eta^2$ | RMS $\varepsilon^2$ | Centroid $\varepsilon^2$ | RF śr. test AUC [%] | GB śr. test AUC [%] | Obserwacja |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`band_rms_soft` (kanoniczny)** | 1,330 | 0,2214 | 0,2934 | 0,7336 | **71,34** | **69,35** | Najlepsza średnia po 3 klasach; chroni `rhonchi` |
+| `fullband_rms_soft` (`80–2000 Hz`) | 1,268 | **0,0319** | **0,0570** | 0,7332 | 70,87 | 69,05 | 7× niższe $\eta^2$ RMS, lecz brak zysku AUC |
+| `mad_soft` (`1,4826 × MAD`) | 1,463 | 0,0360 | 0,0793 | 0,7331 | 71,24 | 68,42 | Bardzo zbliżona do baseline w RF (`-0,10 pp`) |
+| `gated_lufs_soft` (ITU-R BS.1770) | 1,374 | 0,0517 | 0,0611 | 0,7348 | 70,49 | 67,28 | Lekko lepsze `crackles` (`73,4%` GB), strata na `rhonchi` (`-4,7 pp*`) |
+| `agc_soft` (wolna obwiednia `1 s`) | **1,062** | 0,0462 | 0,0623 | 0,7352 | 70,45 | 67,99 | Najrówniejszy RMS (`1,06×`), zysk w `crackles`/`wheezes`, ale strata na `rhonchi` (`-5,5 pp*`) |
+| `dwt_subband_soft` (DWT `db4`, `±9 dB`) | 1,275 | 0,0345 | 0,0643 | **0,7209** | 70,09 | 67,63 | Ślepe wyrównywanie oktaw tłumi kontrast patologii (`-1,1` do `-2,8 pp*`) |
+
+**Wniosek:** silniejsze wyrównanie całkowitego RMS (5–7× mniejsze $\eta^2$) nie przekłada się automatycznie na wyższe średnie AUC dla wszystkich trzech klas, ponieważ metody dynamiczne (`agc_soft`, `gated_lufs_soft`) spłaszczają ciągłe modulacje `rhonchi`, a wyrównanie podpasm DWT osłabia fizjologiczny kontrast widmowy. **Kanoniczny `band_rms_soft` (`default_preprocessor()`) pozostaje więc domyślnym preprocesorem projektu.**
 
 ---
 
-## 2. Audyt spójności: jak faktycznie normalizowano audio w notatnikach `04–12` (ważne dla Rozdz. 3 i 4!)
+## 2. Audyt spójności: konfiguracja normalizacji w notatnikach `04–14`
 
-> **UWAGA METODOLOGICZNA (wykryta podczas audytu kodu):** Moduł `AudioPreprocessor` (HP `80 Hz` + pasmo `100–400 Hz`) został zaimplementowany w `src/audio.py` i zweryfikowany w `04_merge_datasets.ipynb`, natomiast **nie został włączony jako preprocesor wejściowy w notatnikach odszumiania (`05–06`) ani klasyfikacji (`07–12`)**. Poniższa tabela dokumentuje faktyczny tor przetwarzania sygnału w każdym etapie projektu, aby zapobiec niespójnościom między Rozdziałem 3 a Rozdziałem 4 pracy:
+> **Aktualizacja spójności kodu (stan bieżący repozytorium):** Kanoniczny `default_preprocessor()` (`band_rms_soft`: HP `80 Hz`, pasmo `100–400 Hz` `P30–P85` → `target_rms = 0,05`, limiter `tanh` `0,3 → 0,99`) został spójnie wpięty jako opcjonalny/domyślny preprocesor (`USE_PREPROCESSOR = True`) we wszystkich notatnikach `04–14`. Poniższa tabela rozróżnia konfigurację w kodzie od tego, które eksperymenty zostały już przeliczone w nowym wariancie:
 
-| Etap / Notatnik | Wejściowe próbkowanie | Użycie `AudioPreprocessor` (HP 80 + 100–400 Hz) | Faktyczna normalizacja / filtracja sygnału |
-| :--- | :---: | :---: | :--- |
-| **04** (`04_merge_datasets.ipynb`) | `4 000 Hz` | **TAK** (`target_rms=0.1`) | Pełna ewaluacja przed vs po na `17 022` nagraniach (`all_features_preprocessed.parquet`). |
-| **05–06** (odszumiacze: Wave-U-Net, MANNER, CMGAN) | `4 000 Hz` (`data/cache/denoising_4k/`) | **NIE** (`audio_preprocessor=None`) | Wewnętrzna normalizacja w metodzie `enhance()` każdego modelu (Wave-U-Net: szczytowa; CMGAN: RMS); generator szumu: HP `20 Hz` (MUSAN dodatkowo LP `500–1500 Hz`). |
-| **07** (klasyczne ML: 51 cech) | `4 000 Hz` (`_raw`) | **NIE** (`audio_preprocessor=None`) | 51 cech wyliczonych z surowego sygnału `4 kHz`, skalowanie `StandardScaler` wewnątrz potoku `sklearn` dla LR/SVM. |
-| **08–09** (`mel-CNN`, `CRNN`) | `4 000 Hz` (`classifier_audio/<wariant>`) | **NIE** (surowe lub odszumione `4 kHz`) | Log-melspektrogram (`48` pasm, **`50–2000 Hz`** — odrzuca `< 50 Hz`), **standaryzacja Z-score per nagranie** po ważnych ramkach w `MelCNN.log_mel()` (usuwa różnice wzmocnienia między stetoskopami) + `SpecAugment`. |
-| **10–12** (`BEATs`, `ATST-Frame`, `OPERA-CT`) | `4 000 Hz → 16 000 Hz` (`torchaudio.resample`) | **NIE** (surowe lub odszumione `4 kHz`) | Pełnopasmowa normalizacja **`normalise_rms(audio, target=0.05)`** w `src/classification/frozen.py`, a następnie natywna normalizacja każdego front-endu (BEATs: Kaldi fbank AudioSet; ATST-Frame: `60–7800 Hz`, `top_db=80`, min-max; OPERA-CT: `50–8000 Hz`, `top_db=80`, per-nagranie `[0, 1]`). |
-
-**Konsekwencja dla pracy:**
-- W Rozdziale 4 (`ch:modele`) **nie należy pisać**, że klasyfikatory `07–12` trenowano na wyjściu z `AudioPreprocessor` — zamiast tego należy rzetelnie opisać faktyczną normalizację zastosowaną w każdym torze (`StandardScaler` / per-recording Z-score log-Mel / `normalise_rms(0.05)`), a ewentualny wpływ zastąpienia `normalise_rms` lub cech `_raw` modułem `AudioPreprocessor` potraktować jako jawną ablację lub ograniczenie/kierunek rozwoju.
+| Etap / Notatnik | Wejściowe próbkowanie | `default_preprocessor()` (`soft band rms`) | Dodatkowa normalizacja / cechy | Status przeliczenia |
+| :--- | :---: | :---: | :--- | :---: |
+| **04** (`04_merge_datasets.ipynb`) | `4 000 Hz` | **TAK** (`target_rms=0,05`, `soft_knee=0,3`) | Pełna ewaluacja przed vs po na `17 022` nagraniach | **Przeliczony** |
+| **05–06** (odszumiacze: Wave-U-Net, MANNER, CMGAN) | `4 000 Hz` | Wpięty w kodzie (`USE_PREPROCESSOR = True`) | Wewnętrzna normalizacja w `enhance()`, generator szumu `min_freq_hz=80` | Checkpointy historyczne bez `AudioPreprocessor` (opisane w Sekcji 3) |
+| **07 / 07b** (klasyczne ML) | `4 000 Hz` | **TAK** (`band_rms_soft`) + ablacja 6 metod w `07b` | **126 cech** (`71` bazowych + `55` falkowych DWT/WPD `db4`), `StandardScaler + PCA` dla LR/SVM/RF, surowe 126 dla GB | **Przeliczony** |
+| **08–09** (`mel-CNN`, `CRNN`) | `4 000 Hz` | Wpięty w kodzie (`USE_PREPROCESSOR = True`) | Log-Mel (`48` pasm, `f_min=80 Hz`), Z-score per nagranie + `SpecAugment` | Wyniki w Rozdz. 4 z poprzedniego przebiegu (bez `AudioPreprocessor`) |
+| **10–12, 14** (`BEATs`, `ATST-Frame`, `OPERA-CT`, `Audio-JEPA`) | `4 000 → 16 000 Hz` | Wpięty w kodzie (`USE_PREPROCESSOR = True`) | `normalise_rms(audio, target=0.05)` + natywne front-endy | `10–12` z poprzedniego przebiegu; `14` w wariancie nowym |
 
 ---
 

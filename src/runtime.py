@@ -21,7 +21,7 @@ from typing import Any, cast
 import torch
 from torch import nn
 
-from src.audio import AudioPreprocessor
+from src.audio import AudioNormalizer
 
 
 def configure_torch_gpu(
@@ -154,7 +154,7 @@ def maybe_compile(
 def variant_key(
     run: str | None,
     models_dir: Path,
-    preprocessor: AudioPreprocessor | None = None,
+    preprocessor: AudioNormalizer | None = None,
 ) -> str:
     """Canonical cache / output folder name for an audio variant.
 

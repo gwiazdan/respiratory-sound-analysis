@@ -20,6 +20,7 @@ dependencies=[
     "pyarrow>=25.0.1",
     "pyfonts>=1.4.1",
     "pypalettes>=0.2.1",
+    "pywavelets>=1.10.0",
     "safetensors>=0.8.0",
     "scikit-bio>=0.7.3",
     "scikit-learn>=1.9.0",
@@ -117,6 +118,7 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = [
     "librosa.*",
+    "pywt.*",
     "scipy.*",
     "torchaudio.*",
     "matplotlib.*",

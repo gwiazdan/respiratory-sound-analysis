@@ -21,6 +21,7 @@ from math import gcd
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 from joblib import Parallel, delayed
 from scipy.signal import resample_poly
@@ -95,6 +96,14 @@ def _datasets(data_dir: Path, names: Sequence[str]) -> dict[str, Dataset]:
     return {name: factories[name]() for name in names}
 
 
+def _label(anomalies: dict[str, pd.Series], column: str, wav_path: object) -> bool | None:
+    """Recording-level label; ``None`` when the column is missing or the value is NA."""
+    if column not in anomalies:
+        return None
+    value = anomalies[column][wav_path]
+    return None if pd.isna(value) else bool(value)
+
+
 def collect_train_recordings(
     data_dir: Path,
     datasets: Sequence[str] = DATASET_CHOICES,
@@ -114,10 +123,9 @@ def collect_train_recordings(
             patient = getattr(row, "patient_id", None)
             equipment = getattr(row, "recording_equipment", "") or ""
             group = recording_group(name, str(row.wav_path), patient)
-            crackles = bool(anomalies["crackles"][row.wav_path]) if "crackles" in anomalies else False
-            wheezes = bool(anomalies["wheezes"][row.wav_path]) if "wheezes" in anomalies else False
-            rhonchi_val = anomalies["rhonchi"][row.wav_path] if "rhonchi" in anomalies else None
-            rhonchi = None if rhonchi_val is None or bool(rhonchi_val != rhonchi_val) else bool(rhonchi_val)
+            crackles = bool(_label(anomalies, "crackles", row.wav_path))
+            wheezes = bool(_label(anomalies, "wheezes", row.wav_path))
+            rhonchi = _label(anomalies, "rhonchi", row.wav_path)  # None = not annotated (ICBHI)
             recordings.append(
                 Recording(
                     Path(str(row.wav_path)),

@@ -60,15 +60,15 @@ def _make_sine_wav(path: Path, freq_hz: float, amplitude: float, sr: int = 4000,
 
 def test_audio_preprocessor_metadata_dtype_short_clip_and_filtering() -> None:
     pre = default_preprocessor()
-    assert pre.cache_tag == "pre_hp80_b100-400_rms0p05_f50_sk0p3"
+    assert pre.cache_tag == "pre_hp80_b100-400_rms0p025_f50_sk0p5"
     assert pre.config_dict() == {
         "sr": 4000,
         "f_hp": 80.0,
         "f_low": 100.0,
         "f_high": 400.0,
-        "target_rms": 0.05,
+        "target_rms": 0.025,
         "frame_ms": 50.0,
-        "soft_knee": 0.3,
+        "soft_knee": 0.5,
         "ceiling": 0.99,
         "max_gain": 1e4,
     }
@@ -101,22 +101,22 @@ def test_audio_preprocessor_metadata_dtype_short_clip_and_filtering() -> None:
     assert out_q.dtype == np.float32
     rms_q = float(np.sqrt(np.mean(out_q**2)))
     rms_l = float(np.sqrt(np.mean(out_l**2)))
-    assert abs(rms_q - rms_l) < 0.01
-    assert 0.035 < rms_q < 0.07
+    assert abs(rms_q - rms_l) < 0.005
+    assert 0.015 < rms_q < 0.04
 
 
 def test_audio_preprocessor_soft_limiter_linearity_monotonicity_and_bounds() -> None:
     pre = default_preprocessor()
-    # Strictly linear below soft_knee (0.3), C1-smooth and monotonic above, bounded by ceiling (0.99).
-    x = np.array([-50.0, -2.0, -0.6, -0.3, -0.1, 0.0, 0.1, 0.3, 0.6, 1.5, 5.0, 50.0], dtype=np.float32)
+    # Strictly linear below soft_knee (0.5), C1-smooth and monotonic above, bounded by ceiling (0.99).
+    x = np.array([-50.0, -2.5, -1.2, -0.5, -0.1, 0.0, 0.1, 0.5, 0.7, 1.2, 2.5, 50.0], dtype=np.float32)
     y = pre._limit(x)
     assert np.all(np.abs(y) <= pre.ceiling + 1e-6)
     # Strictly identity for |x| <= soft_knee.
-    linear_mask = np.abs(x) <= 0.3
+    linear_mask = np.abs(x) <= 0.5
     assert np.allclose(y[linear_mask], x[linear_mask], atol=1e-7)
     # Odd symmetry and strict peak ordering in the compression region (unlike hard clip).
     assert np.allclose(y, -pre._limit(-x), atol=1e-6)
-    assert 0.3 < y[8] < y[9] < y[10] < pre.ceiling
+    assert 0.5 < y[8] < y[9] < y[10] < pre.ceiling
     # Finite float16 representation even for extreme spikes.
     y_f16 = y.astype(np.float16)
     assert np.isfinite(y_f16).all()
@@ -190,9 +190,9 @@ def test_save_processed_audio_and_build_cache_apply_preprocessor(tmp_path: Path)
         audio_preprocessor=pre,
     )
     saved = np.load(out_paths[0]).astype(np.float32)
-    # Without HP 80 Hz the 20 Hz rumble would have RMS ~0.42; after AudioPreprocessor it is ~0.05.
+    # Without HP 80 Hz the 20 Hz rumble would have RMS ~0.42; after AudioPreprocessor it is ~0.025.
     assert len(seen_rms) == 1
-    assert 0.035 < seen_rms[0] < 0.07
+    assert 0.015 < seen_rms[0] < 0.04
     assert np.allclose(saved, pre(y).astype(np.float16).astype(np.float32), atol=1e-3)
 
     # Denoising build_cache stores float16 preprocessed audio.

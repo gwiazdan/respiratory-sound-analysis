@@ -102,6 +102,18 @@ class SPRSoundDataset(Dataset):
                     try:
                         data = json.load(f)
                         events = data["event_annotation"]
+                        parts = filename.split("_")
+                        raw_patient_id = parts[0]
+                        patient_age = float(parts[1])
+                        patient_gender = {"0": "Male", "1": "Female"}[parts[2]]
+                        if raw_patient_id:
+                            patient_id = raw_patient_id
+                        else:
+                            # Anonymous SPRSound recordings start with "_" (empty patient_id).
+                            # Group by (edition folder, age, gender) instead of lumping all 387
+                            # unrelated recordings into one "" mega-group.
+                            subdir = json_file.parent.name.replace("_json", "")
+                            patient_id = f"anon:{subdir}:{parts[1]}:{parts[2]}"
 
                         for event in events:
                             event_type = event["type"].lower()
@@ -113,12 +125,10 @@ class SPRSoundDataset(Dataset):
                                     "event_type": event_type,
                                     "filename": filename,
                                     "wav_path": str(wav_paths[filename]),
-                                    "patient_id": filename.split("_")[0],
-                                    "patient_age": float(filename.split("_")[1]),
-                                    "patient_gender": {"0": "Male", "1": "Female"}[
-                                        filename.split("_")[2]
-                                    ],
-                                    "chest_location": filename.split("_")[3],
+                                    "patient_id": patient_id,
+                                    "patient_age": patient_age,
+                                    "patient_gender": patient_gender,
+                                    "chest_location": parts[3],
                                 }
                             )
                     except Exception as e:

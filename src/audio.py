@@ -40,7 +40,7 @@ class _BaseAudioNormalizer:
         sr: int = 4000,
         f_hp: float = 80.0,
         target_rms: float = 0.05,
-        soft_knee: float | None = 0.3,
+        soft_knee: float | None = 0.5,
         ceiling: float = 0.99,
         max_gain: float = 1e4,
     ) -> None:
@@ -122,9 +122,14 @@ def _trimmed_frame_rms(
         return float(np.sqrt(np.mean(signal**2)))
     frames = signal[: num_frames * frame_len].reshape(num_frames, frame_len)
     frame_rms = np.sqrt(np.mean(frames**2, axis=1))
-    lo, hi = np.percentile(frame_rms, [p_low, p_high])
-    valid_frames = frame_rms[(frame_rms >= lo) & (frame_rms <= hi)]
-    return float(np.mean(valid_frames)) if len(valid_frames) > 0 else float(np.mean(frame_rms))
+    # Exclude digital-silence / dropout frames using a scale-invariant p95 floor so
+    # recordings with long zero-padded sections do not collapse the gain denominator.
+    p95 = float(np.percentile(frame_rms, 95.0))
+    active = frame_rms[frame_rms > 1e-3 * p95]
+    pool = active if len(active) > 0 else frame_rms
+    lo, hi = np.percentile(pool, [p_low, p_high])
+    valid_frames = pool[(pool >= lo) & (pool <= hi)]
+    return float(np.mean(valid_frames)) if len(valid_frames) > 0 else float(np.mean(pool))
 
 
 def _robust_mad_scale(signal: np.ndarray) -> tuple[float, float]:
@@ -150,9 +155,9 @@ class AudioPreprocessor(_BaseAudioNormalizer):
         f_hp: float = 80.0,
         f_low: float = 100.0,
         f_high: float = 400.0,
-        target_rms: float = 0.05,
+        target_rms: float = 0.025,
         frame_ms: float = 50.0,
-        soft_knee: float | None = 0.3,
+        soft_knee: float | None = 0.5,
         ceiling: float = 0.99,
         max_gain: float = 1e4,
     ) -> None:
@@ -228,7 +233,7 @@ class FullBandRMSPreprocessor(_BaseAudioNormalizer):
         frame_ms: float = 50.0,
         p_low: float = 30.0,
         p_high: float = 85.0,
-        soft_knee: float | None = 0.3,
+        soft_knee: float | None = 0.5,
         ceiling: float = 0.99,
         max_gain: float = 1e4,
     ) -> None:
@@ -279,7 +284,7 @@ class RobustMADPreprocessor(_BaseAudioNormalizer):
         sr: int = 4000,
         f_hp: float = 80.0,
         target_rms: float = 0.05,
-        soft_knee: float | None = 0.3,
+        soft_knee: float | None = 0.5,
         ceiling: float = 0.99,
         max_gain: float = 1e4,
     ) -> None:
@@ -320,7 +325,7 @@ class GatedLoudnessPreprocessor(_BaseAudioNormalizer):
         hop_ms: float = 100.0,
         abs_gate_db: float = -70.0,
         rel_gate_db: float = -10.0,
-        soft_knee: float | None = 0.3,
+        soft_knee: float | None = 0.5,
         ceiling: float = 0.99,
         max_gain: float = 1e4,
     ) -> None:
@@ -398,7 +403,7 @@ class SlowEnvelopeAGCPreprocessor(_BaseAudioNormalizer):
         target_rms: float = 0.05,
         window_ms: float = 1000.0,
         floor_percentile: float = 25.0,
-        soft_knee: float | None = 0.3,
+        soft_knee: float | None = 0.5,
         ceiling: float = 0.99,
         max_gain: float = 1e4,
     ) -> None:
@@ -469,7 +474,7 @@ class WaveletSubbandPreprocessor(_BaseAudioNormalizer):
         max_band_gain_db: float = 9.0,
         alpha: float = 0.5,
         frame_ms: float = 50.0,
-        soft_knee: float | None = 0.3,
+        soft_knee: float | None = 0.5,
         ceiling: float = 0.99,
         max_gain: float = 1e4,
     ) -> None:
@@ -568,7 +573,7 @@ class WaveletSubbandPreprocessor(_BaseAudioNormalizer):
 
 
 def default_preprocessor() -> AudioPreprocessor:
-    """Canonical project-wide AudioPreprocessor (4 kHz, HP 80 Hz, 100-400 Hz RMS -> 0.05, tanh soft-knee 0.3)."""
+    """Canonical project-wide AudioPreprocessor (4 kHz, HP 80 Hz, 100-400 Hz RMS -> 0.025, tanh soft-knee 0.5)."""
     return AudioPreprocessor()
 
 

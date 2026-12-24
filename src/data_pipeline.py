@@ -42,12 +42,14 @@ type Record = int | np.integer | pd.Series | dict[str, object]
 
 
 @lru_cache(maxsize=16)
-def _mel_filterbank(sample_rate: int, n_fft: int) -> np.ndarray:
+def _mel_filterbank(sample_rate: int, n_fft: int, fmin: float = 80.0) -> np.ndarray:
+    n_mels = min(128, max(16, n_fft // 4))
+    resolved_fmin = min(float(fmin), float(sample_rate) / 4.0)
     return librosa.filters.mel(
         sr=sample_rate,
         n_fft=n_fft,
-        n_mels=128,
-        fmin=0.0,
+        n_mels=n_mels,
+        fmin=resolved_fmin,
         fmax=None,
         htk=False,
         norm="slaney",
@@ -158,11 +160,12 @@ def _extract_audio_features(
             f"{prefix}_max": float(np.max(values)),
         }
 
-    rms = librosa.feature.rms(y=audio, frame_length=n_fft, hop_length=hop_length)
+    rms = librosa.feature.rms(y=audio, frame_length=n_fft, hop_length=hop_length, center=False)
     zcr = librosa.feature.zero_crossing_rate(
         y=audio,
         frame_length=n_fft,
         hop_length=hop_length,
+        center=False,
     )
     rms_mean = float(np.mean(rms))
     features: dict[str, object] = {
@@ -172,11 +175,14 @@ def _extract_audio_features(
     features.update(stats(rms, "audio_rms"))
     features.update(stats(zcr, "audio_zcr"))
 
-    stft_mag = np.abs(librosa.stft(audio, n_fft=n_fft, hop_length=hop_length)).astype(
+    stft_mag = np.abs(
+        librosa.stft(audio, n_fft=n_fft, hop_length=hop_length, center=False)
+    ).astype(
         np.float32,
         copy=False,
     )
-    frequencies = _fft_frequencies(sample_rate, n_fft)[:, None]
+    freq_vec = _fft_frequencies(sample_rate, n_fft)
+    frequencies = freq_vec[:, None]
     magnitude_sum = np.sum(stft_mag, axis=0)
     safe_magnitude_sum = np.maximum(magnitude_sum, np.finfo(np.float32).tiny)
     centroid = np.sum(frequencies * stft_mag, axis=0) / safe_magnitude_sum
@@ -186,8 +192,11 @@ def _extract_audio_features(
     rolloff_threshold = 0.85 * magnitude_sum
     cumulative_magnitude = np.cumsum(stft_mag, axis=0)
     rolloff_bins = np.argmax(cumulative_magnitude >= rolloff_threshold, axis=0)
-    rolloff = _fft_frequencies(sample_rate, n_fft)[rolloff_bins]
-    safe_power = np.maximum(stft_mag**2, 1e-10)
+    rolloff = freq_vec[rolloff_bins]
+    # Compute flatness in the >=80 Hz passband so HP-attenuated bins do not bias the geometric mean.
+    in_band = freq_vec >= 80.0
+    stft_band = stft_mag[in_band] if np.any(in_band) else stft_mag
+    safe_power = np.maximum(stft_band**2, 1e-10)
     flatness = np.exp(np.mean(np.log(safe_power), axis=0)) / np.mean(
         safe_power,
         axis=0,
@@ -233,16 +242,22 @@ def _extract_transient_and_band_features(
         frame_rms = np.array([float(np.sqrt(np.mean(audio**2) + 1e-12))], dtype=np.float32)
         frame_peak = np.array([float(np.max(np.abs(audio)))], dtype=np.float32)
     local_cf = frame_peak / (frame_rms + 1e-8)
-    frame_rms_med = float(np.median(frame_rms)) + 1e-8
+    # Use active frames/samples for median denominators so digital-zero dropouts do not
+    # collapse the denominator and explode ratio features.
+    rms_p95 = float(np.percentile(frame_rms, 95))
+    active_rms = frame_rms[frame_rms > 1e-3 * rms_p95]
+    frame_rms_med = float(np.median(active_rms if active_rms.size > 0 else frame_rms)) + 1e-8
 
     if len(audio) >= 3:
         teo = np.abs(audio[1:-1] ** 2 - audio[:-2] * audio[2:])
     else:
         teo = np.zeros(1, dtype=np.float32)
-    teo_med = float(np.median(teo)) + 1e-12
+    teo_p95 = float(np.percentile(teo, 95))
+    active_teo = teo[teo > 1e-6 * teo_p95]
+    teo_med = float(np.median(active_teo if active_teo.size > 0 else teo)) + 1e-12
 
     stft_short = np.abs(
-        librosa.stft(audio, n_fft=short_n_fft, hop_length=short_hop)
+        librosa.stft(audio, n_fft=short_n_fft, hop_length=short_hop, center=False)
     ).astype(np.float32, copy=False)
     power_short = stft_short**2
     freqs = _fft_frequencies(sample_rate, short_n_fft)
@@ -253,34 +268,41 @@ def _extract_transient_and_band_features(
     else:
         spec_flux = np.zeros(1, dtype=np.float32)
 
-    total_band_power = np.sum(power_short[freqs >= 80.0], axis=0) + 1e-12
-    band_low = np.sum(power_short[(freqs >= 80.0) & (freqs < 250.0)], axis=0) / total_band_power
-    band_mid = np.sum(power_short[(freqs >= 250.0) & (freqs < 600.0)], axis=0) / total_band_power
-    band_hi1 = np.sum(power_short[(freqs >= 600.0) & (freqs < 1200.0)], axis=0) / total_band_power
-    band_hi2 = np.sum(power_short[freqs >= 1200.0], axis=0) / total_band_power
+    raw_band_power = np.sum(power_short[freqs >= 80.0], axis=0)
+    active_spec = raw_band_power > 1e-12
+    spec_power = power_short[:, active_spec] if np.any(active_spec) else power_short
+    total_band_power = np.sum(spec_power[freqs >= 80.0], axis=0) + 1e-12
+    band_low = np.sum(spec_power[(freqs >= 80.0) & (freqs < 250.0)], axis=0) / total_band_power
+    band_mid = np.sum(spec_power[(freqs >= 250.0) & (freqs < 600.0)], axis=0) / total_band_power
+    band_hi1 = np.sum(spec_power[(freqs >= 600.0) & (freqs < 1200.0)], axis=0) / total_band_power
+    band_hi2 = np.sum(spec_power[freqs >= 1200.0], axis=0) / total_band_power
 
     hf_rms = np.sqrt(np.sum(power_short[freqs >= 300.0], axis=0) + 1e-12)
-    hf_burst = hf_rms / (float(np.median(hf_rms)) + 1e-8)
+    hf_p95 = float(np.percentile(hf_rms, 95))
+    active_hf = hf_rms[hf_rms > 1e-3 * hf_p95]
+    hf_med = float(np.median(active_hf if active_hf.size > 0 else hf_rms)) + 1e-8
+    hf_burst = hf_rms / hf_med
 
     zcr_short = librosa.feature.zero_crossing_rate(
         y=audio,
         frame_length=short_n_fft,
         hop_length=short_hop,
+        center=False,
     )[0]
 
     return {
         "local_cf_p90": float(np.percentile(local_cf, 90)),
         "local_cf_p99": float(np.percentile(local_cf, 99)),
         "local_cf_std": float(np.std(local_cf)),
-        "rms32_p95_med": float(np.percentile(frame_rms, 95) / frame_rms_med),
-        "rms32_p99_med": float(np.percentile(frame_rms, 99) / frame_rms_med),
-        "teo_p99_med": float(np.percentile(teo, 99) / teo_med),
-        "teo_p999_med": float(np.percentile(teo, 99.9) / teo_med),
+        "rms32_p95_med": float(np.clip(np.percentile(frame_rms, 95) / frame_rms_med, 0.0, 100.0)),
+        "rms32_p99_med": float(np.clip(np.percentile(frame_rms, 99) / frame_rms_med, 0.0, 100.0)),
+        "teo_p99_med": float(np.clip(np.percentile(teo, 99) / teo_med, 0.0, 1e4)),
+        "teo_p999_med": float(np.clip(np.percentile(teo, 99.9) / teo_med, 0.0, 1e4)),
         "spec_flux_mean": float(np.mean(spec_flux)),
         "spec_flux_p95": float(np.percentile(spec_flux, 95)),
         "spec_flux_p99": float(np.percentile(spec_flux, 99)),
-        "hf_burst_p95": float(np.percentile(hf_burst, 95)),
-        "hf_burst_p99": float(np.percentile(hf_burst, 99)),
+        "hf_burst_p95": float(np.clip(np.percentile(hf_burst, 95), 0.0, 100.0)),
+        "hf_burst_p99": float(np.clip(np.percentile(hf_burst, 99), 0.0, 100.0)),
         "zcr32_p95": float(np.percentile(zcr_short, 95)),
         "zcr32_std": float(np.std(zcr_short)),
         "band_80_250_mean": float(np.mean(band_low)),
@@ -302,8 +324,8 @@ class MultiDatasetPipelineBuilder:
     """Build train/test dataframes from multiple dataset sources."""
 
     FEATURE_SAMPLE_RATE = 4000
-    _SCHEMA_VERSION = 2
-    _FEATURE_EXTRACTION_VERSION = 5
+    _SCHEMA_VERSION = 3
+    _FEATURE_EXTRACTION_VERSION = 6
     _MANIFEST_NAME = "manifest.json"
     _ALL_DATASET_NAME = "all.parquet"
     _FEATURE_DATASET_NAME = "all_features.parquet"
@@ -564,8 +586,14 @@ class MultiDatasetPipelineBuilder:
         target_sample_rate = sr
         if target_sample_rate is None and audio_preprocessor is not None:
             target_sample_rate = self._preprocessor_sample_rate(audio_preprocessor)
-        audio, sample_rate = librosa.load(wav_path, sr=target_sample_rate)
-        return _apply_audio_preprocessor(audio, audio_preprocessor), int(sample_rate)
+        if target_sample_rate is not None:
+            return _load_feature_audio(wav_path, int(target_sample_rate), audio_preprocessor)
+        audio, sample_rate = sf.read(wav_path, dtype="float32", always_2d=False)
+        if audio.ndim == 2:
+            audio = np.mean(audio, axis=1, dtype=np.float32)
+        return _apply_audio_preprocessor(
+            np.asarray(audio, dtype=np.float32), audio_preprocessor
+        ), int(sample_rate)
 
     def load_audio_fragment(
         self,

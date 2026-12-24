@@ -46,12 +46,38 @@ MIN_RMS = 1e-4  # near-silent segments make SNR meaningless
 @dataclass(frozen=True)
 class Recording:
     path: Path
-    group: str  # patient id where known, otherwise the recording itself
+    group: str  # patient / recording-day group (disjoint across train/val)
     source: str
     # recording-level annotations, used to check that clean-recording selection does not
-    # remove pathological recordings disproportionately
+    # remove pathological recordings disproportionately and to stratify group val splits
     crackles: bool = False
     wheezes: bool = False
+    rhonchi: bool | None = None
+    equipment: str = ""
+
+
+def recording_group(source: str, wav_path: str | Path, patient: object = None) -> str:
+    """Return a leak-free group identifier for patient/session-disjoint splitting.
+
+    * Datasets with ``patient_id`` (ICBHI, SPRSound) group by ``(source, patient_id)``.
+    * ``HF_Lung_V1`` lacks patient IDs, while its official train/test split is 100%
+      calendar-day-disjoint. Grouping by recording calendar day prevents splitting
+      15 s ``trunc`` slices (``_0.._3``) and consecutive ``steth`` auscultations
+      taken seconds apart from the same patient across train and val.
+    """
+    if patient is not None and str(patient).strip() != "":
+        return f"{source}:{patient}"
+    stem = Path(wav_path).stem
+    if source == "hf":
+        parts = stem.split("_")
+        if len(parts) == 3 and parts[0] == "trunc":
+            date_parts = parts[1].split("-")
+            if len(date_parts) >= 3:
+                return f"hf:day:{date_parts[0]}-{date_parts[1]}-{date_parts[2]}"
+        if len(parts) == 5 and parts[0] == "steth" and len(parts[1]) == 8 and parts[1].isdigit():
+            d = parts[1]
+            return f"hf:day:{d[:4]}-{d[4:6]}-{d[6:8]}"
+    return f"{source}:{wav_path}"
 
 
 def _datasets(data_dir: Path, names: Sequence[str]) -> dict[str, Dataset]:
@@ -80,27 +106,137 @@ def collect_train_recordings(
     for name, dataset in _datasets(data_dir, datasets).items():
         train_df, _ = dataset.get_train_test(split=split, random_state=random_state)
         anomalies = {
-            column: train_df.groupby("wav_path")[column].max().astype(bool)
-            for column in ("crackles", "wheezes")
+            column: train_df.groupby("wav_path")[column].max().astype("boolean")
+            for column in ("crackles", "wheezes", "rhonchi")
             if column in train_df.columns
         }
         for row in train_df.drop_duplicates("wav_path").itertuples(index=False):
             patient = getattr(row, "patient_id", None)
-            group = f"{name}:{patient}" if patient is not None else f"{name}:{row.wav_path}"
-            flags = {column: bool(values[row.wav_path]) for column, values in anomalies.items()}
-            recordings.append(Recording(Path(str(row.wav_path)), group, name, **flags))
+            equipment = getattr(row, "recording_equipment", "") or ""
+            group = recording_group(name, str(row.wav_path), patient)
+            crackles = bool(anomalies["crackles"][row.wav_path]) if "crackles" in anomalies else False
+            wheezes = bool(anomalies["wheezes"][row.wav_path]) if "wheezes" in anomalies else False
+            rhonchi_val = anomalies["rhonchi"][row.wav_path] if "rhonchi" in anomalies else None
+            rhonchi = None if rhonchi_val is None or bool(rhonchi_val != rhonchi_val) else bool(rhonchi_val)
+            recordings.append(
+                Recording(
+                    Path(str(row.wav_path)),
+                    group,
+                    name,
+                    crackles=crackles,
+                    wheezes=wheezes,
+                    rhonchi=rhonchi,
+                    equipment=str(equipment),
+                )
+            )
         log.info("%s: %d train recordings", name, train_df["wav_path"].nunique())
     return recordings
+
+
+def _split_source_groups(
+    recs: Sequence[Recording],
+    val_fraction: float,
+    rng: np.random.Generator,
+    n_trials: int = 400,
+) -> set[str]:
+    """Select a subset of groups for one source matching ``val_fraction`` and label/equipment rates."""
+    by_group: dict[str, list[Recording]] = {}
+    for rec in recs:
+        by_group.setdefault(rec.group, []).append(rec)
+    group_names = sorted(by_group)
+    n_groups = len(group_names)
+    if n_groups <= 1:
+        return set(group_names)
+
+    n_total = len(recs)
+    target_rows = max(1, round(n_total * val_fraction))
+    target_groups = max(1, min(n_groups - 1, round(n_groups * val_fraction)))
+
+    # Build per-group count matrix: [rows, crackles, wheezes, rhonchi_pos, rhonchi_valid, equip_0, ...]
+    equipments = sorted({r.equipment for r in recs if r.equipment})
+    equip_idx = {eq: i for i, eq in enumerate(equipments)}
+    n_cols = 5 + len(equipments)
+    mat = np.zeros((n_groups, n_cols), dtype=np.float64)
+    for gi, gname in enumerate(group_names):
+        g_recs = by_group[gname]
+        mat[gi, 0] = len(g_recs)
+        mat[gi, 1] = sum(1 for r in g_recs if r.crackles)
+        mat[gi, 2] = sum(1 for r in g_recs if r.wheezes)
+        mat[gi, 3] = sum(1 for r in g_recs if r.rhonchi is True)
+        mat[gi, 4] = sum(1 for r in g_recs if r.rhonchi is not None)
+        for r in g_recs:
+            if r.equipment in equip_idx:
+                mat[gi, 5 + equip_idx[r.equipment]] += 1.0
+
+    totals = mat.sum(axis=0)
+    full_c_rate = totals[1] / max(totals[0], 1.0)
+    full_w_rate = totals[2] / max(totals[0], 1.0)
+    full_r_rate = totals[3] / max(totals[4], 1.0) if totals[4] > 0 else 0.0
+    full_eq_rates = totals[5:] / max(totals[0], 1.0) if len(equipments) > 1 else np.empty(0)
+
+    def _cost(indices: list[int]) -> float:
+        sub = mat[indices].sum(axis=0)
+        rows = sub[0]
+        if rows <= 0 or rows >= n_total:
+            return float("inf")
+        row_err = abs(rows - target_rows) / max(target_rows, 1.0)
+        c_err = abs(sub[1] / rows - full_c_rate)
+        w_err = abs(sub[2] / rows - full_w_rate)
+        r_err = abs(sub[3] / max(sub[4], 1.0) - full_r_rate) if totals[4] > 0 and sub[4] > 0 else 0.0
+        # Penalize missing positives for any label present in the source.
+        miss_pen = 0.0
+        if totals[1] > 0 and (sub[1] == 0 or sub[1] == rows):
+            miss_pen += 5.0
+        if totals[2] > 0 and (sub[2] == 0 or sub[2] == rows):
+            miss_pen += 5.0
+        if totals[3] > 0 and (sub[3] == 0 or sub[3] == sub[4]):
+            miss_pen += 5.0
+        eq_err = (
+            float(np.abs(sub[5:] / rows - full_eq_rates).sum()) if len(equipments) > 1 else 0.0
+        )
+        return float(1.5 * row_err + 2.0 * (c_err + w_err + r_err) + 1.5 * eq_err + miss_pen)
+
+    best_indices: list[int] | None = None
+    best_cost = float("inf")
+    for _ in range(n_trials):
+        perm = rng.permutation(n_groups)
+        # Grow candidate group set around target_rows (and target_groups) and check prefixes.
+        cum_rows = 0.0
+        chosen: list[int] = []
+        for idx in perm:
+            g_idx = int(idx)
+            if len(chosen) >= n_groups - 1:
+                break
+            chosen.append(g_idx)
+            cum_rows += mat[g_idx, 0]
+            if cum_rows >= 0.7 * target_rows or len(chosen) >= target_groups:
+                c = _cost(chosen)
+                if c < best_cost:
+                    best_cost = c
+                    best_indices = list(chosen)
+            if cum_rows >= 1.35 * target_rows and len(chosen) >= target_groups:
+                break
+
+    if best_indices is None:
+        best_indices = list(range(target_groups))
+    return {group_names[i] for i in best_indices}
 
 
 def split_by_group(
     recordings: Sequence[Recording], val_fraction: float = 0.1, seed: int = 0
 ) -> tuple[list[Recording], list[Recording]]:
-    """Hold out ``val_fraction`` of the groups (patients) for validation."""
-    groups = sorted({rec.group for rec in recordings})
+    """Hold out ``val_fraction`` of each source's recordings by disjoint group.
+
+    Stratifies independently within every ``source`` so that validation preserves
+    per-source sample share, equipment mix, and multi-label prevalence without
+    ever splitting a group (patient or recording day) across train and val.
+    """
     rng = np.random.default_rng(seed)
-    rng.shuffle(groups)
-    val_groups = set(groups[: max(1, round(len(groups) * val_fraction))])
+    sources = sorted({rec.source for rec in recordings})
+    val_groups: set[str] = set()
+    for src in sources:
+        src_recs = [rec for rec in recordings if rec.source == src]
+        val_groups.update(_split_source_groups(src_recs, val_fraction, rng))
     train = [rec for rec in recordings if rec.group not in val_groups]
     val = [rec for rec in recordings if rec.group in val_groups]
     return train, val

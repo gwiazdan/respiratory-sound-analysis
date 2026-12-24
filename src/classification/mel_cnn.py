@@ -33,7 +33,12 @@ from torch.utils.data import Dataset as TorchDataset
 from tqdm.auto import tqdm
 
 from src.data_pipeline import MultiDatasetPipelineBuilder
-from src.denoising.training_data import DATASET_CHOICES, _datasets, split_by_group
+from src.denoising.training_data import (
+    DATASET_CHOICES,
+    _datasets,
+    recording_group,
+    split_by_group,
+)
 from src.runtime import (
     auto_num_workers,
     configure_torch_gpu,
@@ -86,13 +91,13 @@ def collect_recordings(
             for row in frame.drop_duplicates("wav_path").itertuples(index=False):
                 wav_path = str(row.wav_path)
                 patient = getattr(row, "patient_id", None)
+                equipment = getattr(row, "recording_equipment", "") or ""
                 rows.append(
                     {
                         "wav_path": wav_path,
-                        "group": f"{name}:{patient}"
-                        if patient is not None
-                        else f"{name}:{wav_path}",
+                        "group": recording_group(name, wav_path, patient),
                         "source": name,
+                        "equipment": str(equipment),
                         "part": part,
                         **{target: labels.loc[row.wav_path, target] for target in TARGETS},
                     }
@@ -102,13 +107,23 @@ def collect_recordings(
         table[target] = table[target].astype("boolean")
     train = table[table["part"] == "train"]
     recordings = [
-        Recording(Path(path), group, source)
-        for path, group, source in train[["wav_path", "group", "source"]].itertuples(index=False)
+        Recording(
+            Path(path),
+            group,
+            source,
+            crackles=bool(crackles),
+            wheezes=bool(wheezes),
+            rhonchi=None if pd.isna(rhonchi) else bool(rhonchi),
+            equipment=equipment,
+        )
+        for path, group, source, equipment, crackles, wheezes, rhonchi in train[
+            ["wav_path", "group", "source", "equipment", *TARGETS]
+        ].itertuples(index=False)
     ]
     _, val = split_by_group(recordings, val_fraction=val_fraction, seed=seed)
     val_paths = {str(rec.path) for rec in val}
     table.loc[table["wav_path"].isin(val_paths) & (table["part"] == "train"), "part"] = "val"
-    return table
+    return table.drop(columns=["equipment"])
 
 
 # --------------------------------------------------------------------------- #

@@ -147,7 +147,9 @@ class Attention(nn.Module):
             seq = torch.arange(n, device=device)
             indices = (seq[:, None] - seq[None, :]).clamp(-self.max_pos_emb, self.max_pos_emb)
             indices = indices + self.max_pos_emb
-            self._rel_index_cache[key] = indices
+            # A tensor made under inference_mode cannot be used later in training.
+            if not torch.is_inference_mode_enabled():
+                self._rel_index_cache[key] = indices
         return indices
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -482,7 +484,8 @@ class CMGANFrontEnd:
         window = self._windows.get(device)
         if window is None:
             window = torch.hamming_window(self.n_fft, device=device)
-            self._windows[device] = window
+            if not torch.is_inference_mode_enabled():
+                self._windows[device] = window
         return window
 
     @staticmethod

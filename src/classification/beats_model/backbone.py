@@ -429,7 +429,9 @@ class MultiheadAttention(nn.Module):
                 relative_position,
                 bidirectional=True
             )
-            self._rel_pos_bucket_cache[cache_key] = relative_position_bucket
+            # A tensor made under inference_mode cannot be used later in training.
+            if not torch.is_inference_mode_enabled():
+                self._rel_pos_bucket_cache[cache_key] = relative_position_bucket
         values = self.relative_attention_bias(relative_position_bucket)
         values = values.permute([2, 0, 1])
         return values

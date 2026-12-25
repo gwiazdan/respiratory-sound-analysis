@@ -18,30 +18,18 @@ from src.classification.atst_model.frame_ast import Attention as AtstAttention
 from src.classification.atst_model.frame_ast import get_attention_mask
 from src.classification.beats import BeatsEncoder
 from src.classification.beats_model import BEATs, BEATsConfig
+from src.classification.data import SAMPLE_RATE, TARGETS, auc_per_class, labels_array
 from src.classification.evaluation import (
     PairedBootstrap,
-    auc_per_class,
     evaluate,
     has_valid_run,
     load_seeds,
     tune_fusion,
 )
-from src.classification.frozen import (
-    ENCODER_SAMPLE_RATE,
-    HeadConfig,
-    PoolingHead,
-    VRAMBatchLoader,
-    VRAMSequenceStore,
-    normalise_rms,
-)
-from src.classification.mel_cnn import (
-    SAMPLE_RATE,
-    TARGETS,
-    MelCNN,
-    MelCNNConfig,
-    labels_array,
-    weighted_bce,
-)
+from src.classification.frozen import ENCODER_SAMPLE_RATE, HeadConfig, PoolingHead, normalise_rms
+from src.classification.mel_cnn import MelCNN, MelCNNConfig
+from src.classification.training import weighted_bce
+from src.classification.vram import VRAMBatchLoader, VRAMSequenceStore
 from src.data_pipeline import _extract_audio_features
 from src.denoising.cmgan import CMGAN, CMGANConfig
 from src.denoising.inference import has_audio_dir, save_processed_audio
@@ -58,7 +46,9 @@ from src.runtime import (
 )
 
 
-def _make_sine_wav(path: Path, freq_hz: float, amplitude: float, sr: int = 4000, seconds: float = 2.0) -> None:
+def _make_sine_wav(
+    path: Path, freq_hz: float, amplitude: float, sr: int = 4000, seconds: float = 2.0
+) -> None:
     t = np.arange(int(sr * seconds), dtype=np.float32) / sr
     y = amplitude * np.sin(2 * np.pi * freq_hz * t)
     sf.write(str(path), y, sr)
@@ -114,7 +104,9 @@ def test_audio_preprocessor_metadata_dtype_short_clip_and_filtering() -> None:
 def test_audio_preprocessor_soft_limiter_linearity_monotonicity_and_bounds() -> None:
     pre = default_preprocessor()
     # Strictly linear below soft_knee (0.5), C1-smooth and monotonic above, bounded by ceiling (0.99).
-    x = np.array([-50.0, -2.5, -1.2, -0.5, -0.1, 0.0, 0.1, 0.5, 0.7, 1.2, 2.5, 50.0], dtype=np.float32)
+    x = np.array(
+        [-50.0, -2.5, -1.2, -0.5, -0.1, 0.0, 0.1, 0.5, 0.7, 1.2, 2.5, 50.0], dtype=np.float32
+    )
     y = pre._limit(x)
     assert np.all(np.abs(y) <= pre.ceiling + 1e-6)
     # Strictly identity for |x| <= soft_knee.
@@ -486,7 +478,9 @@ def test_na_aware_evaluation_bootstrap_fusion_and_has_valid_run(tmp_path: Path) 
     assert np.isnan(metrics_icbhi["rhonchi"]["AUC"])
     assert np.isfinite(metrics_icbhi["crackles"]["AUC"])
 
-    boot = PairedBootstrap(y, n_resamples=50, seed=0, subsets={"all": np.ones(6, bool), "icbhi": icbhi_mask})
+    boot = PairedBootstrap(
+        y, n_resamples=50, seed=0, subsets={"all": np.ones(6, bool), "icbhi": icbhi_mask}
+    )
     auc_rh, lo_rh, hi_rh = boot.interval(p1, 2, "all")
     assert np.isfinite(auc_rh)
     assert lo_rh <= hi_rh

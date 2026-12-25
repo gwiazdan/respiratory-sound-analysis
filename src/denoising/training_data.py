@@ -96,12 +96,70 @@ def _datasets(data_dir: Path, names: Sequence[str]) -> dict[str, Dataset]:
     return {name: factories[name]() for name in names}
 
 
-def _label(anomalies: dict[str, pd.Series], column: str, wav_path: object) -> bool | None:
-    """Recording-level label; ``None`` when the column is missing or the value is NA."""
-    if column not in anomalies:
-        return None
-    value = anomalies[column][wav_path]
-    return None if pd.isna(value) else bool(value)
+RECORDING_LABELS = ("crackles", "wheezes", "rhonchi")
+
+
+def recording_table(
+    data_dir: Path,
+    datasets: Sequence[str] = DATASET_CHOICES,
+    split: float = 0.7,
+    random_state: int = 42,
+) -> pd.DataFrame:
+    """One row per recording of the pipeline train/test split (by patient).
+
+    Columns: ``wav_path``, ``group`` (:func:`recording_group`), ``source``, ``equipment``,
+    ``part`` (``train`` / ``test``) and the recording-level labels :data:`RECORDING_LABELS`
+    as nullable booleans (``<NA>`` = the dataset does not annotate that class). The same
+    table feeds the classifiers (:func:`src.classification.data.collect_recordings`) and the
+    denoisers (:func:`collect_train_recordings`), so both use one split.
+    """
+    rows: list[dict[str, object]] = []
+    for name, dataset in _datasets(data_dir, datasets).items():
+        parts = dict(
+            zip(("train", "test"), dataset.get_train_test(split, random_state), strict=True)
+        )
+        for part, frame in parts.items():
+            present = [label for label in RECORDING_LABELS if label in frame.columns]
+            labels = frame.groupby("wav_path")[present].max().astype("boolean")
+            for row in frame.drop_duplicates("wav_path").itertuples(index=False):
+                wav_path = str(row.wav_path)
+                rows.append(
+                    {
+                        "wav_path": wav_path,
+                        "group": recording_group(name, wav_path, getattr(row, "patient_id", None)),
+                        "source": name,
+                        "equipment": str(getattr(row, "recording_equipment", "") or ""),
+                        "part": part,
+                        **{
+                            label: labels.loc[row.wav_path, label] if label in present else pd.NA
+                            for label in RECORDING_LABELS
+                        },
+                    }
+                )
+            if part == "train":
+                log.info("%s: %d train recordings", name, frame["wav_path"].nunique())
+    table = pd.DataFrame(rows)
+    for label in RECORDING_LABELS:
+        table[label] = table[label].astype("boolean")
+    return table
+
+
+def recordings_from_table(table: pd.DataFrame) -> list[Recording]:
+    """:class:`Recording` objects for the rows of :func:`recording_table` (in order)."""
+    return [
+        Recording(
+            Path(path),
+            group,
+            source,
+            crackles=bool(crackles) if not pd.isna(crackles) else False,
+            wheezes=bool(wheezes) if not pd.isna(wheezes) else False,
+            rhonchi=None if pd.isna(rhonchi) else bool(rhonchi),  # None = not annotated (ICBHI)
+            equipment=equipment,
+        )
+        for path, group, source, equipment, crackles, wheezes, rhonchi in table[
+            ["wav_path", "group", "source", "equipment", *RECORDING_LABELS]
+        ].itertuples(index=False)
+    ]
 
 
 def collect_train_recordings(
@@ -111,34 +169,8 @@ def collect_train_recordings(
     random_state: int = 42,
 ) -> list[Recording]:
     """Recordings from the classifier *train* split (same split as the pipeline)."""
-    recordings: list[Recording] = []
-    for name, dataset in _datasets(data_dir, datasets).items():
-        train_df, _ = dataset.get_train_test(split=split, random_state=random_state)
-        anomalies = {
-            column: train_df.groupby("wav_path")[column].max().astype("boolean")
-            for column in ("crackles", "wheezes", "rhonchi")
-            if column in train_df.columns
-        }
-        for row in train_df.drop_duplicates("wav_path").itertuples(index=False):
-            patient = getattr(row, "patient_id", None)
-            equipment = getattr(row, "recording_equipment", "") or ""
-            group = recording_group(name, str(row.wav_path), patient)
-            crackles = bool(_label(anomalies, "crackles", row.wav_path))
-            wheezes = bool(_label(anomalies, "wheezes", row.wav_path))
-            rhonchi = _label(anomalies, "rhonchi", row.wav_path)  # None = not annotated (ICBHI)
-            recordings.append(
-                Recording(
-                    Path(str(row.wav_path)),
-                    group,
-                    name,
-                    crackles=crackles,
-                    wheezes=wheezes,
-                    rhonchi=rhonchi,
-                    equipment=str(equipment),
-                )
-            )
-        log.info("%s: %d train recordings", name, train_df["wav_path"].nunique())
-    return recordings
+    table = recording_table(data_dir, datasets, split, random_state)
+    return recordings_from_table(table[table["part"] == "train"])
 
 
 def _split_source_groups(
@@ -190,7 +222,9 @@ def _split_source_groups(
         row_err = abs(rows - target_rows) / max(target_rows, 1.0)
         c_err = abs(sub[1] / rows - full_c_rate)
         w_err = abs(sub[2] / rows - full_w_rate)
-        r_err = abs(sub[3] / max(sub[4], 1.0) - full_r_rate) if totals[4] > 0 and sub[4] > 0 else 0.0
+        r_err = (
+            abs(sub[3] / max(sub[4], 1.0) - full_r_rate) if totals[4] > 0 and sub[4] > 0 else 0.0
+        )
         # Penalize missing positives for any label present in the source.
         miss_pen = 0.0
         if totals[1] > 0 and (sub[1] == 0 or sub[1] == rows):
@@ -199,9 +233,7 @@ def _split_source_groups(
             miss_pen += 5.0
         if totals[3] > 0 and (sub[3] == 0 or sub[3] == sub[4]):
             miss_pen += 5.0
-        eq_err = (
-            float(np.abs(sub[5:] / rows - full_eq_rates).sum()) if len(equipments) > 1 else 0.0
-        )
+        eq_err = float(np.abs(sub[5:] / rows - full_eq_rates).sum()) if len(equipments) > 1 else 0.0
         return float(1.5 * row_err + 2.0 * (c_err + w_err + r_err) + 1.5 * eq_err + miss_pen)
 
     best_indices: list[int] | None = None

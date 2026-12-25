@@ -40,25 +40,25 @@ from torch import nn
 from torch.nn import functional as nn_functional
 
 from src.classification.beats_model import BEATs, BEATsConfig
+from src.classification.data import SAMPLE_RATE
 from src.classification.frozen import (
     ENCODER_SAMPLE_RATE,
     CropDataset,
     HeadConfig,
-    HeadResult,
-    HeadTrainConfig,
     PoolingHead,
-    SequenceSource,
-    VRAMBatchLoader,
-    VRAMSequenceStore,
     embed_recordings,
-    fit,
     frame_mask,
     normalise_rms,
-    seed_everything,
     sequence_loader,
+)
+from src.classification.training import (
+    TrainConfig,
+    TrainResult,
+    fit,
+    seed_everything,
     weighted_bce,
 )
-from src.classification.mel_cnn import SAMPLE_RATE
+from src.classification.vram import SequenceSource, VRAMBatchLoader, VRAMSequenceStore
 from src.runtime import configure_torch_gpu, make_adamw, maybe_compile, unwrap_compiled
 
 FRAME_SECONDS = 0.16  # one transformer time step: 16 filterbank frames of 10 ms
@@ -251,12 +251,12 @@ def train_finetune(
     val_files: SequenceSource,
     val_labels: np.ndarray,
     config: HeadConfig | None = None,
-    train_config: HeadTrainConfig | None = None,
+    train_config: TrainConfig | None = None,
     progress: bool = True,
-) -> HeadResult:
+) -> TrainResult:
     """Fine-tune BEATs and the head together on random ``chunk_seconds`` crops of 4 kHz audio."""
     config = config or HeadConfig()
-    cfg = train_config or HeadTrainConfig(epochs=15, batch_size=16, compile=True)
+    cfg = train_config or TrainConfig(epochs=15, batch_size=16, compile=True)
     seed_everything(cfg.seed)
     device = configure_torch_gpu(cfg.device)
     model = BeatsClassifier(beats, config).to(device)
@@ -321,15 +321,17 @@ def train_finetune(
         weight_decay=cfg.weight_decay,
         device=device,
     )
-    history, best_epoch = fit(
+    history, best = fit(
         model,
         step_model,
         loader,
         optimizer,
         weighted_bce(train_labels, device),
-        cfg.epochs,
         lambda: predict_audio(model, val_source, batch_size=cfg.val_batch_size),
         val_labels,
+        cfg,
         progress,
     )
-    return HeadResult(model, history, best_epoch, {"model": asdict(config), "train": asdict(cfg)})
+    return TrainResult.from_fit(
+        model, history, best, {"model": asdict(config), "train": asdict(cfg)}
+    )

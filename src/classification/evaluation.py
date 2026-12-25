@@ -1,4 +1,4 @@
-"""Evaluation shared by the classification notebooks (07-13).
+"""Evaluation shared by the classification notebooks (07-14).
 
 Every model is trained with several seeds; a *run* is the probabilities of one seed on the
 validation and test recordings (``predictions.npz``), stored next to its training history.
@@ -16,7 +16,7 @@ and variant is the mean probability over its seeds.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import product
 from pathlib import Path
 from typing import Any
@@ -28,29 +28,69 @@ import seaborn as sns
 import torch
 from sklearn.metrics import roc_auc_score, roc_curve
 
-from src.classification.mel_cnn import TARGETS
+from src.classification.data import TARGETS
+from src.classification.training import EPOCH_SELECTION
+from src.runtime import unwrap_compiled
 
 PARTS = ("val", "test")
 FUSION_GRID = np.round(np.linspace(0, 1, 21), 2)
 
-Run = dict[str, Any]  # "val", "test" (probabilities), "history", "best_epoch"
+Run = dict[str, Any]  # "val", "test" (probabilities), "history", "best_epoch(s)"
 RunKey = tuple[str, str, int]  # (model, audio variant, seed)
 
 
 # --------------------------------------------------------------------------- #
 # Stored runs
 # --------------------------------------------------------------------------- #
+def predict_best(
+    result: Any, predict_fn: Callable[..., np.ndarray], *args: Any, **kwargs: Any
+) -> np.ndarray:
+    """``predict_fn(result.model, ...)`` where column ``k`` uses class ``k``'s best epoch.
+
+    Each distinct best epoch is predicted once; results without per-class weights (older
+    runs, classical models) fall back to a single prediction with ``result.model``.
+    """
+    states = getattr(result, "class_states", None)
+    if not states:
+        return predict_fn(result.model, *args, **kwargs)
+    raw_model = unwrap_compiled(result.model)
+    by_epoch: dict[int, np.ndarray] = {}
+    output: np.ndarray | None = None
+    for k, (epoch, state) in enumerate(zip(result.best_epochs, states, strict=True)):
+        if epoch not in by_epoch:
+            raw_model.load_state_dict(state)
+            by_epoch[epoch] = predict_fn(result.model, *args, **kwargs)
+        if output is None:
+            output = by_epoch[epoch].copy()
+        output[:, k] = by_epoch[epoch][:, k]
+    raw_model.load_state_dict(states[0])
+    if output is None:
+        raise ValueError("result has no best epochs")
+    return output
+
+
 def save_run(
     directory: Path, result: Any, val: np.ndarray, test: np.ndarray, weights: bool = True
 ) -> None:
-    """Save a trained run: probabilities, history, configs and (optionally) the weights."""
+    """Save a trained run: probabilities, history, configs and (optionally) the weights.
+
+    With per-class epochs, ``model.pt`` holds ``{"best_epochs": [...], "states": {epoch: ...}}``
+    (one state per distinct epoch).
+    """
     directory.mkdir(parents=True, exist_ok=True)
+    best_epochs = list(getattr(result, "best_epochs", []) or [])
+    states = getattr(result, "class_states", None) or []
     if weights:
-        torch.save(result.model.state_dict(), directory / "model.pt")
+        if states:
+            unique = dict(zip(best_epochs, states, strict=True))
+            torch.save({"best_epochs": best_epochs, "states": unique}, directory / "model.pt")
+        else:
+            torch.save(result.model.state_dict(), directory / "model.pt")
     result.history.to_csv(directory / "history.csv", index=False)
-    (directory / "config.json").write_text(
-        json.dumps({**result.configs, "best_epoch": result.best_epoch}, indent=2, default=str)
-    )
+    meta: dict[str, Any] = {**result.configs, "best_epoch": result.best_epoch}
+    if best_epochs:
+        meta |= {"best_epochs": best_epochs, "epoch_selection": EPOCH_SELECTION}
+    (directory / "config.json").write_text(json.dumps(meta, indent=2, default=str))
     np.savez(directory / "predictions.npz", val=val, test=test)
 
 
@@ -58,19 +98,31 @@ def load_run(directory: Path) -> Run:
     stored = np.load(directory / "predictions.npz")
     history = directory / "history.csv"
     config = directory / "config.json"
+    meta = json.loads(config.read_text()) if config.exists() else {}
     return {
         "val": stored["val"],
         "test": stored["test"],
         "history": pd.read_csv(history) if history.exists() else None,
-        "best_epoch": json.loads(config.read_text())["best_epoch"] if config.exists() else None,
+        "best_epoch": meta.get("best_epoch"),
+        "best_epochs": meta.get("best_epochs"),
     }
 
 
 def has_valid_run(directory: Path, n_classes: int = len(TARGETS)) -> bool:
-    """Whether ``directory`` has ``predictions.npz`` matching ``n_classes``."""
+    """Whether ``directory`` has ``predictions.npz`` matching ``n_classes``.
+
+    Runs trained over epochs must also use the current epoch selection (:data:`EPOCH_SELECTION`);
+    older runs chosen by the mean AUC are treated as missing and retrained. Runs without epochs
+    (classical models, ``best_epoch = None``) are always accepted.
+    """
     path = directory / "predictions.npz"
     if not path.exists():
         return False
+    config = directory / "config.json"
+    if config.exists():
+        meta = json.loads(config.read_text())
+        if meta.get("best_epoch") is not None and meta.get("epoch_selection") != EPOCH_SELECTION:
+            return False
     with np.load(path) as stored:
         return all(
             part in stored and stored[part].ndim == 2 and stored[part].shape[1] == n_classes
@@ -121,18 +173,6 @@ def ensembles(
 # --------------------------------------------------------------------------- #
 # Metrics
 # --------------------------------------------------------------------------- #
-def auc_per_class(y: np.ndarray, p: np.ndarray) -> np.ndarray:
-    aucs: list[float] = []
-    for k in range(y.shape[1]):
-        valid = ~np.isnan(y[:, k])
-        yk = y[valid, k]
-        if len(yk) > 0 and 0 < yk.sum() < len(yk):
-            aucs.append(float(roc_auc_score(yk, p[valid, k])))
-        else:
-            aucs.append(np.nan)
-    return np.array(aucs, dtype=float)
-
-
 def youden_threshold(y: np.ndarray, p: np.ndarray) -> float:
     """Threshold maximising sensitivity + specificity (chosen on the validation set)."""
     valid = ~np.isnan(y)
@@ -251,9 +291,12 @@ def per_source_table(
 class PairedBootstrap:
     """ΔAUC of two models on the same bootstrap resamples of the test recordings.
 
+    ``groups`` (one label per test recording, e.g. patient or recording day) makes it a
+    cluster bootstrap: whole groups are drawn with replacement, so recordings of one patient
+    stay together and the intervals account for their correlation. Without ``groups`` single
+    recordings are resampled (intervals too narrow when patients have many recordings).
     ``subsets`` (name -> mask) restricts the comparison to part of the test set; each subset
     gets its own resamples, drawn in order from one generator seeded with ``seed``.
-    Recordings, not patients, are resampled, so the intervals may be slightly too narrow.
     """
 
     ALL = "wszystkie"
@@ -264,14 +307,25 @@ class PairedBootstrap:
         n_resamples: int = 2000,
         seed: int = 0,
         subsets: Mapping[str, np.ndarray] | None = None,
+        groups: np.ndarray | Sequence[object] | None = None,
     ) -> None:
         self.y_test = y_test
         self.subsets = dict(subsets or {self.ALL: np.ones(len(y_test), bool)})
+        labels = np.arange(len(y_test)) if groups is None else np.asarray(groups)
+        if len(labels) != len(y_test):
+            raise ValueError("groups must have one label per test recording")
         rng = np.random.default_rng(seed)
         self.samples = {}
         for name, mask in self.subsets.items():
             pool = np.flatnonzero(mask)
-            self.samples[name] = [rng.choice(pool, len(pool)) for _ in range(n_resamples)]
+            _, codes = np.unique(labels[pool], return_inverse=True)
+            members = [pool[codes == g] for g in range(codes.max() + 1)] if len(pool) else []
+            self.samples[name] = [
+                np.concatenate([members[g] for g in rng.integers(0, len(members), len(members))])
+                if members
+                else pool
+                for _ in range(n_resamples)
+            ]
 
     def interval(
         self, p: np.ndarray, k: int, subset: str | None = None

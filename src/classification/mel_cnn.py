@@ -16,114 +16,28 @@ eliminating disk I/O during training and validation.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import numpy as np
-import pandas as pd
 import torch
 import torchaudio
-from sklearn.metrics import roc_auc_score
 from torch import nn
 from torch.utils.data import DataLoader
 from torch.utils.data import Dataset as TorchDataset
-from tqdm.auto import tqdm
 
-from src.data_pipeline import MultiDatasetPipelineBuilder
-from src.denoising.training_data import (
-    DATASET_CHOICES,
-    _datasets,
-    recording_group,
-    split_by_group,
+from src.classification.data import SAMPLE_RATE, TARGETS
+from src.classification.training import (
+    TrainConfig,
+    TrainResult,
+    fit,
+    seed_everything,
+    weighted_bce,
 )
-from src.runtime import (
-    auto_num_workers,
-    configure_torch_gpu,
-    make_adamw,
-    maybe_compile,
-    unwrap_compiled,
-)
-
-if TYPE_CHECKING:
-    from src.classification.frozen import VRAMBatchLoader, VRAMSequenceStore
-
-SAMPLE_RATE = MultiDatasetPipelineBuilder.FEATURE_SAMPLE_RATE
-TARGETS = ("crackles", "wheezes", "rhonchi")
-
-
-def labels_array(recordings: pd.DataFrame) -> np.ndarray:
-    """Return ``(recordings, classes)`` float32 targets with ``1.0 / 0.0 / np.nan``."""
-    return np.asarray(
-        recordings[list(TARGETS)].to_numpy(dtype=np.float32, na_value=np.nan),
-        dtype=np.float32,
-    )
-
-
-# --------------------------------------------------------------------------- #
-# Recordings
-# --------------------------------------------------------------------------- #
-def collect_recordings(
-    data_dir: Path,
-    datasets: Sequence[str] = DATASET_CHOICES,
-    split: float = 0.7,
-    random_state: int = 42,
-    val_fraction: float = 0.1,
-    seed: int = 0,
-) -> pd.DataFrame:
-    """One row per recording with its part of the classifier split.
-
-    ``part`` is ``train`` / ``val`` / ``test``. Train and test are the pipeline split
-    (by patient); ``val`` is held out from train by patient exactly like the denoiser
-    validation set (same ``val_fraction`` and ``seed``).
-    """
-    from src.denoising.training_data import Recording
-
-    rows: list[dict[str, object]] = []
-    for name, dataset in _datasets(data_dir, datasets).items():
-        parts = dict(
-            zip(("train", "test"), dataset.get_train_test(split, random_state), strict=True)
-        )
-        for part, frame in parts.items():
-            labels = frame.groupby("wav_path")[list(TARGETS)].max().astype("boolean")
-            for row in frame.drop_duplicates("wav_path").itertuples(index=False):
-                wav_path = str(row.wav_path)
-                patient = getattr(row, "patient_id", None)
-                equipment = getattr(row, "recording_equipment", "") or ""
-                rows.append(
-                    {
-                        "wav_path": wav_path,
-                        "group": recording_group(name, wav_path, patient),
-                        "source": name,
-                        "equipment": str(equipment),
-                        "part": part,
-                        **{target: labels.loc[row.wav_path, target] for target in TARGETS},
-                    }
-                )
-    table = pd.DataFrame(rows)
-    for target in TARGETS:
-        table[target] = table[target].astype("boolean")
-    train = table[table["part"] == "train"]
-    recordings = [
-        Recording(
-            Path(path),
-            group,
-            source,
-            crackles=bool(crackles),
-            wheezes=bool(wheezes),
-            rhonchi=None if pd.isna(rhonchi) else bool(rhonchi),
-            equipment=equipment,
-        )
-        for path, group, source, equipment, crackles, wheezes, rhonchi in train[
-            ["wav_path", "group", "source", "equipment", *TARGETS]
-        ].itertuples(index=False)
-    ]
-    _, val = split_by_group(recordings, val_fraction=val_fraction, seed=seed)
-    val_paths = {str(rec.path) for rec in val}
-    table.loc[table["wav_path"].isin(val_paths) & (table["part"] == "train"), "part"] = "val"
-    return table.drop(columns=["equipment"])
+from src.classification.vram import VRAMBatchLoader, VRAMSequenceStore
+from src.runtime import configure_torch_gpu, make_adamw, maybe_compile, unwrap_compiled
 
 
 # --------------------------------------------------------------------------- #
@@ -277,7 +191,8 @@ class MelCNN(nn.Module):
             x = self.freq_masking(x)
             for _ in range(self.config.n_time_masks):
                 x = self.time_masking(x)
-        x = self.cnn(x).mean(dim=2)  # average over frequency -> (batch, channels, frames')
+        # channels_last (NHWC) lets cuDNN use its faster bf16 convolution kernels (~30%)
+        x = self.cnn(x.contiguous(memory_format=torch.channels_last)).mean(dim=2)
         x = self.dropout(x)
         frames = x.shape[-1]
         valid = (mask.sum(dim=1) // self.time_reduction).clamp(1, frames)
@@ -308,30 +223,6 @@ class MelCNN(nn.Module):
 # --------------------------------------------------------------------------- #
 # Training and inference
 # --------------------------------------------------------------------------- #
-@dataclass(frozen=True)
-class TrainConfig:
-    epochs: int = 40
-    batch_size: int = 64
-    lr: float = 1e-3
-    weight_decay: float = 1e-2
-    crop_seconds: float = 15.0
-    num_workers: int = field(default_factory=auto_num_workers)
-    seed: int = 0
-    amp: bool = True
-    device: str = "cuda" if torch.cuda.is_available() else "cpu"
-    preload_vram: bool = True
-    compile: bool = True
-    val_batch_size: int = 128
-
-
-@dataclass
-class TrainResult:
-    model: MelCNN
-    history: pd.DataFrame
-    best_epoch: int
-    configs: dict[str, object] = field(default_factory=dict)
-
-
 def _loader(
     dataset: RecordingAudioDataset,
     batch_size: int,
@@ -351,47 +242,6 @@ def _loader(
     )
 
 
-class MaskedBCEWithLogitsLoss(nn.Module):
-    """Multi-label BCEWithLogitsLoss that ignores NaN targets (structural NA)."""
-
-    def __init__(self, pos_weight: torch.Tensor) -> None:
-        super().__init__()
-        self.register_buffer("pos_weight", pos_weight.float())
-
-    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        valid = torch.isfinite(targets)
-        safe_targets = torch.where(valid, targets, torch.zeros_like(targets))
-        per_element = nn.functional.binary_cross_entropy_with_logits(
-            logits,
-            safe_targets,
-            pos_weight=cast(torch.Tensor, self.pos_weight),
-            reduction="none",
-        )
-        masked = torch.where(valid, per_element, torch.zeros_like(per_element))
-        return masked.sum() / valid.sum().clamp_min(1)
-
-
-def weighted_bce(labels: np.ndarray, device: torch.device) -> MaskedBCEWithLogitsLoss:
-    """Masked BCE with per-class ``pos_weight = negatives / positives`` on annotated rows."""
-    arr = np.asarray(labels, dtype=np.float32)
-    positives = np.sum(arr == 1.0, axis=0)
-    negatives = np.sum(arr == 0.0, axis=0)
-    pos_weight = negatives / np.maximum(positives, 1.0)
-    return MaskedBCEWithLogitsLoss(torch.as_tensor(pos_weight, dtype=torch.float32, device=device))
-
-
-def _mean_auc(labels: np.ndarray, probabilities: np.ndarray) -> list[float]:
-    aucs: list[float] = []
-    for k in range(labels.shape[1]):
-        valid = ~np.isnan(labels[:, k])
-        y = labels[valid, k]
-        if len(y) > 0 and 0 < y.sum() < len(y):
-            aucs.append(float(roc_auc_score(y, probabilities[valid, k])))
-        else:
-            aucs.append(math.nan)
-    return aucs
-
-
 @torch.inference_mode()
 def predict(
     model: MelCNN,
@@ -401,8 +251,6 @@ def predict(
     num_workers: int = 0,
 ) -> np.ndarray:
     """Probabilities ``(recordings, classes)`` from whole recordings."""
-    from src.classification.frozen import VRAMSequenceStore
-
     raw_model = cast(MelCNN, unwrap_compiled(model))
     resolved = torch.device(device) if device is not None else next(raw_model.parameters()).device
     use_amp = resolved.type == "cuda"
@@ -445,27 +293,22 @@ def train_classifier(
     train_config: TrainConfig | None = None,
     progress: bool = True,
 ) -> TrainResult:
-    """Train with BCE (positive classes re-weighted) and keep the epoch with the best mean
-    validation AUC."""
-    from src.classification.frozen import VRAMBatchLoader, VRAMSequenceStore
-
+    """Train a mel-CNN / CRNN with the shared recipe (:func:`src.classification.training.fit`)."""
     model_config = model_config or MelCNNConfig()
-    cfg = train_config or TrainConfig()
-    torch.manual_seed(cfg.seed)
-    np.random.seed(cfg.seed)
+    cfg = train_config or TrainConfig(compile=True)
+    seed_everything(cfg.seed)
     device = configure_torch_gpu(cfg.device)
     model = MelCNN(model_config).to(device)
+    model = model.to(memory_format=torch.channels_last)  # type: ignore[call-overload]
     raw_cnn = model.cnn
-    compiled_cnn: nn.Sequential | None = None
     # MelCNN without RNN compiles cleanly end-to-end; CRNN uses pack_padded_sequence(.cpu())
     # so compiling model.cnn once avoids graph breaks while fusing all 2-D convolutions.
-    if cfg.compile and device.type == "cuda" and model_config.rnn is None:
-        step_model: nn.Module = maybe_compile(model, enabled=True, dynamic=True)
-    else:
-        if cfg.compile and device.type == "cuda" and model_config.rnn is not None:
-            compiled_cnn = cast(nn.Sequential, maybe_compile(raw_cnn, enabled=True, dynamic=True))
-            model.cnn = compiled_cnn
-        step_model = model
+    step_model: nn.Module = model
+    if cfg.compile and device.type == "cuda":
+        if model_config.rnn is None:
+            step_model = maybe_compile(model, enabled=True, dynamic=True)
+        else:
+            model.cnn = cast(nn.Sequential, maybe_compile(raw_cnn, enabled=True, dynamic=True))
 
     crop = round(cfg.crop_seconds * model_config.sample_rate)
     train_store: VRAMSequenceStore | None
@@ -492,12 +335,7 @@ def train_classifier(
     loader: DataLoader[tuple[torch.Tensor, torch.Tensor]] | VRAMBatchLoader
     if train_store is not None:
         loader = VRAMBatchLoader(
-            train_store,
-            train_labels,
-            cfg.batch_size,
-            crop=crop,
-            shuffle=True,
-            seed=cfg.seed,
+            train_store, train_labels, cfg.batch_size, crop=crop, shuffle=True, seed=cfg.seed
         )
     else:
         train_set = RecordingAudioDataset(
@@ -506,63 +344,23 @@ def train_classifier(
         generator = torch.Generator().manual_seed(cfg.seed)
         loader = _loader(train_set, cfg.batch_size, True, cfg.num_workers, generator)
 
-    criterion = weighted_bce(train_labels, device)
     optimizer = make_adamw(
         model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, device=device
     )
-    scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer, max_lr=cfg.lr, total_steps=cfg.epochs * len(loader), pct_start=0.1
+    history, best = fit(
+        model,
+        step_model,
+        loader,  # type: ignore[arg-type]
+        optimizer,
+        weighted_bce(train_labels, device),
+        lambda: predict(model, val_source, batch_size=cfg.val_batch_size, device=str(device)),
+        val_labels,
+        cfg,
+        progress,
     )
-    use_amp = cfg.amp and device.type == "cuda"
-
-    history: list[dict[str, float]] = []
-    best_score, best_epoch, best_state = -math.inf, 0, None
-    for epoch in tqdm(range(1, cfg.epochs + 1), desc="epoki", disable=not progress, leave=False):
-        model.train()
-        total_loss = torch.zeros((), device=device)
-        batches = 0
-        for audio, lengths, labels in loader:
-            audio_dev = audio if audio.device == device else audio.to(device, non_blocking=True)
-            labels_dev = labels if labels.device == device else labels.to(device, non_blocking=True)
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-                logits = step_model(audio_dev, lengths)
-            loss = criterion(logits.float(), labels_dev)
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
-            scheduler.step()
-            total_loss.add_(loss.detach())
-            batches += 1
-        val_probabilities = predict(
-            model, val_source, batch_size=cfg.val_batch_size, device=str(device)
-        )
-        aucs = _mean_auc(val_labels, val_probabilities)
-        score = float(np.nanmean(aucs))
-        history.append(
-            {
-                "epoch": epoch,
-                "train_loss": float(total_loss.item()) / max(batches, 1),
-                **{f"val_auc_{t}": a for t, a in zip(TARGETS, aucs, strict=False)},
-                "val_auc_mean": score,
-            }
-        )
-        if score > best_score:
-            best_score, best_epoch = score, epoch
-            if compiled_cnn is not None:
-                model.cnn = raw_cnn
-            best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-            if compiled_cnn is not None:
-                model.cnn = compiled_cnn
-    if compiled_cnn is not None:
-        model.cnn = raw_cnn
-    if best_state is not None:
-        model.load_state_dict(best_state)
-    model.eval()
-    return TrainResult(
-        model=model,
-        history=pd.DataFrame(history),
-        best_epoch=best_epoch,
-        configs={"model": asdict(model_config), "train": asdict(cfg)},
+    model.cnn = raw_cnn
+    return TrainResult.from_fit(
+        model, history, best, {"model": asdict(model_config), "train": asdict(cfg)}
     )
 
 

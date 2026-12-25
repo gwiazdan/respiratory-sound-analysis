@@ -107,18 +107,10 @@ def extract_signal_features(y: np.ndarray, sr: int) -> dict[str, float]:
     crest = float(np.max(np.abs(y)) / (rms + 1e-8))
 
     stft_mag = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop_length))
-    centroid = float(
-        np.mean(librosa.feature.spectral_centroid(S=stft_mag, sr=sr, n_fft=n_fft))
-    )
-    bandwidth = float(
-        np.mean(librosa.feature.spectral_bandwidth(S=stft_mag, sr=sr, n_fft=n_fft))
-    )
+    centroid = float(np.mean(librosa.feature.spectral_centroid(S=stft_mag, sr=sr, n_fft=n_fft)))
+    bandwidth = float(np.mean(librosa.feature.spectral_bandwidth(S=stft_mag, sr=sr, n_fft=n_fft)))
     rolloff = float(
-        np.mean(
-            librosa.feature.spectral_rolloff(
-                S=stft_mag, sr=sr, n_fft=n_fft, roll_percent=0.85
-            )
-        )
+        np.mean(librosa.feature.spectral_rolloff(S=stft_mag, sr=sr, n_fft=n_fft, roll_percent=0.85))
     )
     flatness = float(np.mean(librosa.feature.spectral_flatness(S=stft_mag, power=2.0)))
 
@@ -410,9 +402,7 @@ def compare_groups_stats(
 ) -> pd.DataFrame:
     """Compare acoustic features across 2+ groups with Levene, Welch ANOVA, Kruskal, effect sizes, CI, and BH-FDR."""
     unique_groups = (
-        group_order
-        if group_order is not None
-        else sorted(df[group_col].dropna().unique().tolist())
+        group_order if group_order is not None else sorted(df[group_col].dropna().unique().tolist())
     )
     is_binary = len(unique_groups) == 2
 
@@ -476,9 +466,7 @@ def compare_groups_stats(
             row["p (MW)"] = _format_p(float(p_mw))
             row["_p_mw_raw"] = float(p_mw)
             row["r_rb (kierunek 1 vs 0)"] = round(r_rb, 4)
-            row["r_rb 95% CI"] = (
-                f"[{ci_lo:+.3f}, {ci_hi:+.3f}]" if not np.isnan(ci_lo) else "—"
-            )
+            row["r_rb 95% CI"] = f"[{ci_lo:+.3f}, {ci_hi:+.3f}]" if not np.isnan(ci_lo) else "—"
             p_mw_list.append(float(p_mw))
 
         raw_rows.append(row)
@@ -541,17 +529,19 @@ def posthoc_pairwise_mw(
 ) -> pd.DataFrame:
     """Run all-pairs Mann-Whitney U post-hoc tests with BH-FDR and rank-biserial 95% CI."""
     unique_groups = (
-        group_order
-        if group_order is not None
-        else sorted(df[group_col].dropna().unique().tolist())
+        group_order if group_order is not None else sorted(df[group_col].dropna().unique().tolist())
     )
     rows: list[dict[str, Any]] = []
     p_raw: list[float] = []
     for i in range(len(unique_groups)):
         for j in range(i + 1, len(unique_groups)):
             ga_name, gb_name = unique_groups[i], unique_groups[j]
-            ga = np.asarray(df.loc[df[group_col] == ga_name, value_col].dropna().values, dtype=float)
-            gb = np.asarray(df.loc[df[group_col] == gb_name, value_col].dropna().values, dtype=float)
+            ga = np.asarray(
+                df.loc[df[group_col] == ga_name, value_col].dropna().values, dtype=float
+            )
+            gb = np.asarray(
+                df.loc[df[group_col] == gb_name, value_col].dropna().values, dtype=float
+            )
             if len(ga) < 2 or len(gb) < 2:
                 continue
             u_stat, p_val = stats.mannwhitneyu(ga, gb, alternative="two-sided")
@@ -574,7 +564,16 @@ def posthoc_pairwise_mw(
     for idx, row in enumerate(rows):
         row["p_FDR"] = _format_p(float(p_fdr[idx]))
     return pd.DataFrame(rows)[
-        ["Para (A vs B)", "Mediana A", "Mediana B", "U", "p", "p_FDR", "r_rb (A vs B)", "r_rb 95% CI"]
+        [
+            "Para (A vs B)",
+            "Mediana A",
+            "Mediana B",
+            "U",
+            "p",
+            "p_FDR",
+            "r_rb (A vs B)",
+            "r_rb 95% CI",
+        ]
     ]
 
 
@@ -812,7 +811,9 @@ def cluster_dependence_summary(
         if col not in sub.columns:
             continue
         valid = sub[[cluster_col, col]].dropna()
-        grouped = [g[col].to_numpy(dtype=float) for _, g in valid.groupby(cluster_col) if len(g) > 0]
+        grouped = [
+            g[col].to_numpy(dtype=float) for _, g in valid.groupby(cluster_col) if len(g) > 0
+        ]
         n_c = len(grouped)
         n_obs = len(valid)
         if n_c < 2 or n_obs <= n_c:
@@ -823,9 +824,7 @@ def cluster_dependence_summary(
         ss_within = float(sum(float(np.sum((g - float(np.mean(g))) ** 2)) for g in grouped))
         ms_between = ss_between / (n_c - 1)
         ms_within = ss_within / (n_obs - n_c)
-        k0_feat = float(
-            (n_obs - sum(len(g) ** 2 for g in grouped) / n_obs) / (n_c - 1)
-        )
+        k0_feat = float((n_obs - sum(len(g) ** 2 for g in grouped) / n_obs) / (n_c - 1))
         denom = ms_between + (k0_feat - 1.0) * ms_within
         icc = max(0.0, (ms_between - ms_within) / denom) if denom > 0.0 else 0.0
         design_effect = 1.0 + max(0.0, k0_feat - 1.0) * icc
@@ -857,7 +856,11 @@ def compare_groups_clustered(
     """Aggregate numeric features to independent cluster units before running group comparisons."""
     feat_cols = [c for c in feature_map if c in df.columns]
     agg_dict: dict[str, Any] = {group_col: group_agg, **dict.fromkeys(feat_cols, "mean")}
-    clustered = df.dropna(subset=[cluster_col, group_col]).groupby(cluster_col, as_index=False).agg(agg_dict)
+    clustered = (
+        df.dropna(subset=[cluster_col, group_col])
+        .groupby(cluster_col, as_index=False)
+        .agg(agg_dict)
+    )
     return compare_groups_stats(clustered, group_col, feature_map, group_order=group_order)
 
 
@@ -968,7 +971,10 @@ def collect_provenance_info(
         ("Zbiór danych", dataset_name),
         ("Data analizy", date.today().isoformat()),
         ("Status analizy", "Eksploracyjna / hipotezotwórcza (brak wnioskowania przyczynowego)"),
-        ("Modyfikacja surowych danych", "Nie (odczyt wyłącznie read-only; bufory pochodne w .cache/)"),
+        (
+            "Modyfikacja surowych danych",
+            "Nie (odczyt wyłącznie read-only; bufory pochodne w .cache/)",
+        ),
         ("Ziarno losowe (seed)", str(seed)),
         ("Rewizja Git", git_rev),
         ("Python", platform.python_version()),

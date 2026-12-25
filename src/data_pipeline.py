@@ -175,9 +175,7 @@ def _extract_audio_features(
     features.update(stats(rms, "audio_rms"))
     features.update(stats(zcr, "audio_zcr"))
 
-    stft_mag = np.abs(
-        librosa.stft(audio, n_fft=n_fft, hop_length=hop_length, center=False)
-    ).astype(
+    stft_mag = np.abs(librosa.stft(audio, n_fft=n_fft, hop_length=hop_length, center=False)).astype(
         np.float32,
         copy=False,
     )

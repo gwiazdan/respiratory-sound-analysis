@@ -142,9 +142,7 @@ class WaveletFeatureExtractor:
         total_energy = float(np.sum(energies))
 
         features: dict[str, float] = {}
-        rel_energies = (
-            energies / total_energy if total_energy > _EPS else np.zeros_like(energies)
-        )
+        rel_energies = energies / total_energy if total_energy > _EPS else np.zeros_like(energies)
         for level_idx, (detail, energy, rel_e) in enumerate(
             zip(details, energies, rel_energies, strict=True), start=1
         ):
@@ -191,9 +189,7 @@ class WaveletFeatureExtractor:
         band_arrays = [np.asarray(node.data, dtype=np.float64) for node in nodes]
         energies = np.array([float(np.sum(b * b)) for b in band_arrays], dtype=np.float64)
         total_energy = float(np.sum(energies))
-        rel_energies = (
-            energies / total_energy if total_energy > _EPS else np.zeros_like(energies)
-        )
+        rel_energies = energies / total_energy if total_energy > _EPS else np.zeros_like(energies)
 
         features: dict[str, float] = {}
         for idx, (band, rel_e) in enumerate(zip(band_arrays, rel_energies, strict=True)):

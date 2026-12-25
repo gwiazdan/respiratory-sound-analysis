@@ -48,8 +48,16 @@ def test_normalization_suite_metadata_convergence_and_edge_cases(tmp_path: Path)
     sr = 4000
     t = np.arange(sr * 4, dtype=np.float32) / sr
     # Two recordings with 25x different vesicular amplitude and opposite sub-80 Hz rumble.
-    sig_quiet = 0.008 * np.sin(2 * np.pi * 220 * t) + 0.004 * np.sin(2 * np.pi * 480 * t) + 0.4 * np.sin(2 * np.pi * 25 * t)
-    sig_loud = 0.20 * np.sin(2 * np.pi * 220 * t) + 0.10 * np.sin(2 * np.pi * 480 * t) + 0.01 * np.sin(2 * np.pi * 25 * t)
+    sig_quiet = (
+        0.008 * np.sin(2 * np.pi * 220 * t)
+        + 0.004 * np.sin(2 * np.pi * 480 * t)
+        + 0.4 * np.sin(2 * np.pi * 25 * t)
+    )
+    sig_loud = (
+        0.20 * np.sin(2 * np.pi * 220 * t)
+        + 0.10 * np.sin(2 * np.pi * 480 * t)
+        + 0.01 * np.sin(2 * np.pi * 25 * t)
+    )
 
     short_12 = np.linspace(-0.2, 0.3, 12, dtype=np.float32)
     short_128 = 0.05 * np.sin(2 * np.pi * 250 * np.arange(128, dtype=np.float32) / sr)
@@ -82,7 +90,9 @@ def test_normalization_suite_metadata_convergence_and_edge_cases(tmp_path: Path)
         rms_q = float(np.sqrt(np.mean(out_q**2)))
         rms_l = float(np.sqrt(np.mean(out_l**2)))
         assert 0.02 < rms_q < 0.12, f"Unexpected RMS {rms_q} for {name}"
-        assert abs(rms_q - rms_l) / max(rms_q, rms_l) < 0.15, f"Divergent RMS for {name}: {rms_q} vs {rms_l}"
+        assert abs(rms_q - rms_l) / max(rms_q, rms_l) < 0.15, (
+            f"Divergent RMS for {name}: {rms_q} vs {rms_l}"
+        )
 
 
 def test_slow_envelope_agc_flattens_slow_drift_and_keeps_crackle_impulses() -> None:
@@ -123,11 +133,16 @@ def test_wavelet_subband_preprocessor_partially_compensates_high_band_rolloff() 
     def _hi_ratio(x: np.ndarray) -> float:
         freqs = np.fft.rfftfreq(len(x), d=1.0 / sr)
         power = np.abs(np.fft.rfft(x)) ** 2
-        return float(power[(freqs >= 600) & (freqs <= 1000)].sum() / (power[(freqs >= 150) & (freqs <= 300)].sum() + 1e-12))
+        return float(
+            power[(freqs >= 600) & (freqs <= 1000)].sum()
+            / (power[(freqs >= 150) & (freqs <= 300)].sum() + 1e-12)
+        )
 
     raw_gap = _hi_ratio(low + hi_a) / _hi_ratio(low + hi_b)
     eq_gap = _hi_ratio(out_a) / _hi_ratio(out_b)
-    assert eq_gap < raw_gap * 0.5, f"Expected subband gap compression: raw={raw_gap:.2f}, eq={eq_gap:.2f}"
+    assert eq_gap < raw_gap * 0.5, (
+        f"Expected subband gap compression: raw={raw_gap:.2f}, eq={eq_gap:.2f}"
+    )
 
 
 def test_wavelet_feature_extractor_sensitivity_and_scale_invariance() -> None:
@@ -135,7 +150,9 @@ def test_wavelet_feature_extractor_sensitivity_and_scale_invariance() -> None:
     t = np.arange(sr * 4, dtype=np.float32) / sr
     rng = np.random.default_rng(123)
     # Broadband vesicular-like noise + low tone.
-    base = 0.04 * np.sin(2 * np.pi * 180 * t) + 0.015 * rng.standard_normal(len(t)).astype(np.float32)
+    base = 0.04 * np.sin(2 * np.pi * 180 * t) + 0.015 * rng.standard_normal(len(t)).astype(
+        np.float32
+    )
 
     # Synthetic crackles: sparse 10 ms high-frequency bursts (~850 Hz -> D2).
     crackle_sig = base.copy()

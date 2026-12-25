@@ -36,25 +36,25 @@ from torch import nn
 from torch.nn import functional as nn_functional
 
 from src.classification.audio_jepa_model import AudioJepaViT
+from src.classification.data import SAMPLE_RATE
 from src.classification.frozen import (
     ENCODER_SAMPLE_RATE,
     CropDataset,
     HeadConfig,
-    HeadResult,
-    HeadTrainConfig,
     PoolingHead,
-    SequenceSource,
-    VRAMBatchLoader,
-    VRAMSequenceStore,
     embed_recordings,
-    fit,
     frame_mask,
     normalise_rms,
-    seed_everything,
     sequence_loader,
+)
+from src.classification.training import (
+    TrainConfig,
+    TrainResult,
+    fit,
+    seed_everything,
     weighted_bce,
 )
-from src.classification.mel_cnn import SAMPLE_RATE
+from src.classification.vram import SequenceSource, VRAMBatchLoader, VRAMSequenceStore
 from src.runtime import configure_torch_gpu, make_adamw, maybe_compile, unwrap_compiled
 
 N_FFT = 2048
@@ -300,17 +300,15 @@ def train_finetune(
     val_files: SequenceSource,
     val_labels: np.ndarray,
     config: HeadConfig | None = None,
-    train_config: HeadTrainConfig | None = None,
+    train_config: TrainConfig | None = None,
     progress: bool = True,
     *,
     freeze_blocks: int = 0,
     active_freq_patches: int = ACTIVE_FREQ_PATCHES,
-) -> HeadResult:
+) -> TrainResult:
     """Fine-tune Audio-JEPA-base and the head together on random ``chunk_seconds`` crops."""
     config = config or HeadConfig(time_mask=32)
-    cfg = train_config or HeadTrainConfig(
-        epochs=25, batch_size=32, backbone_lr=8e-5, compile=True
-    )
+    cfg = train_config or TrainConfig(epochs=25, batch_size=32, backbone_lr=8e-5, compile=True)
     seed_everything(cfg.seed)
     device = configure_torch_gpu(cfg.device)
     model = AudioJepaClassifier(
@@ -385,24 +383,22 @@ def train_finetune(
     param_groups = [{"params": head_params, "lr": cfg.lr}]
     if encoder_params:
         param_groups.insert(0, {"params": encoder_params, "lr": cfg.backbone_lr})
-    optimizer = make_adamw(
-        param_groups, lr=cfg.lr, weight_decay=cfg.weight_decay, device=device
-    )
-    history, best_epoch = fit(
+    optimizer = make_adamw(param_groups, lr=cfg.lr, weight_decay=cfg.weight_decay, device=device)
+    history, best = fit(
         model,
         step_model,
         loader,
         optimizer,
         weighted_bce(train_labels, device),
-        cfg.epochs,
         lambda: predict_audio(model, val_source, batch_size=cfg.val_batch_size),
         val_labels,
+        cfg,
         progress,
     )
-    return HeadResult(
+    return TrainResult.from_fit(
         model,
         history,
-        best_epoch,
+        best,
         {
             "model": asdict(config),
             "train": asdict(cfg),

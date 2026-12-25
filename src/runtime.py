@@ -13,7 +13,9 @@ classification (``src.classification``) pipelines:
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
+import shutil
 import warnings
 from collections.abc import Iterable
 from pathlib import Path
@@ -124,6 +126,33 @@ def unwrap_compiled(model: nn.Module) -> nn.Module:
     return cast(nn.Module, getattr(model, "_orig_mod", model))
 
 
+_CPP_WARNED = False
+
+
+def _allow_eager_fallback_without_cpp_compiler() -> None:
+    """On Windows without MSVC (``cl``), let graphs that need C++ codegen run in eager mode.
+
+    Triton compiles the CUDA kernels, but any CPU op inside a graph (e.g. a ``.cpu()`` /
+    ``.item()`` in BEATs fine-tuning) makes Inductor call the C++ compiler, which raises on
+    the first forward pass. ``suppress_errors`` falls back to eager for just those graphs.
+    """
+    global _CPP_WARNED
+    if os.name != "nt" or shutil.which(os.environ.get("CXX", "cl")) is not None:
+        return
+    import torch._dynamo
+
+    torch._dynamo.config.suppress_errors = True  # noqa: SLF001
+    # The expected fallbacks would otherwise print long "WON'T CONVERT" tracebacks.
+    torch._logging.set_logs(dynamo=logging.ERROR, inductor=logging.ERROR)  # noqa: SLF001
+    if not _CPP_WARNED:
+        warnings.warn(
+            "No C++ compiler (MSVC cl) found; graphs that need it will run in eager mode.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        _CPP_WARNED = True
+
+
 _TRITON_WARNED = False
 
 
@@ -155,6 +184,7 @@ def maybe_compile(
             )
             _TRITON_WARNED = True
         return model
+    _allow_eager_fallback_without_cpp_compiler()
     try:
         compiled = torch.compile(model, dynamic=dynamic, mode=mode)
         return cast(nn.Module, compiled)

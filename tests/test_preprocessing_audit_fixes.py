@@ -25,7 +25,9 @@ def test_recording_group_clusters_hf_lung_by_calendar_day() -> None:
 
     # Datasets with explicit patient IDs keep patient grouping.
     assert recording_group("icbhi", "/data/101_1b1_Al_sc_Meditron.wav", 101) == "icbhi:101"
-    assert recording_group("spr", "/data/anon.wav", "anon:test2025:3.9:0") == "spr:anon:test2025:3.9:0"
+    assert (
+        recording_group("spr", "/data/anon.wav", "anon:test2025:3.9:0") == "spr:anon:test2025:3.9:0"
+    )
 
 
 def test_split_by_group_is_disjoint_and_stratified_per_source() -> None:

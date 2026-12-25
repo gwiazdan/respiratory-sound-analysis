@@ -16,8 +16,8 @@ from src.classification.audio_jepa import (
     _remap_state_dict,
 )
 from src.classification.audio_jepa_model import AudioJepaViT
+from src.classification.data import SAMPLE_RATE, TARGETS
 from src.classification.frozen import ENCODER_SAMPLE_RATE, HeadConfig, embed_recordings
-from src.classification.mel_cnn import SAMPLE_RATE, TARGETS
 
 
 def _tiny_vit(drop_path_rate: float = 0.0) -> AudioJepaViT:
@@ -111,9 +111,7 @@ def test_classifier_finetune_backward_and_freeze(freeze_blocks: int) -> None:
 
 def test_specaugment_preserves_db_range_and_short_clip_pads_silence() -> None:
     torch.manual_seed(7)
-    encoder = AudioJepaEncoder(
-        _tiny_vit(), HeadConfig(freq_mask=32, time_mask=48)
-    ).train()
+    encoder = AudioJepaEncoder(_tiny_vit(), HeadConfig(freq_mask=32, time_mask=48)).train()
 
     # Very short clip (< 16 mel frames): padded tail must be -100 dB silence, never 0 dB.
     short_audio = 0.01 * torch.randn(1, 2000)

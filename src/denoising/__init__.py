@@ -4,6 +4,7 @@
   :class:`~src.denoising.base.DenoisingModel` subclass with a config dataclass and add it to
   ``MODELS``,
 - :mod:`~src.denoising.training` - model-specific losses and optimisers,
+- :mod:`~src.denoising.trainer` - the training loop shared by every model,
 - :mod:`~src.denoising.inference` - denoising whole recordings and datasets,
 - :mod:`~src.denoising.training_data`, :mod:`~src.denoising.noise`,
   :mod:`~src.denoising.musan`, :mod:`~src.denoising.audio_tagging` - noisy/clean training pairs.

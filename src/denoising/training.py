@@ -1,7 +1,7 @@
 """Model-specific training recipes: loss, optimiser, learning-rate schedule and defaults.
 
-The training loop (notebook ``05_denoising_training.ipynb``) is shared by all models; only
-what differs between them lives here. :func:`recipe_for` returns the recipe for a network's
+The training loop (:mod:`src.denoising.trainer`) is shared by all models; only what
+differs between them lives here. :func:`recipe_for` returns the recipe for a network's
 class, or :class:`TrainingRecipe` (L1 on the enhanced waveform, Adam) for models that have
 none yet.
 
@@ -58,7 +58,9 @@ class MultiResolutionSTFTLoss(nn.Module):
         self.factor_mag = factor_mag
 
     @staticmethod
-    def _magnitude(x: torch.Tensor, fft: int, hop: int, win: int, window: torch.Tensor) -> torch.Tensor:
+    def _magnitude(
+        x: torch.Tensor, fft: int, hop: int, win: int, window: torch.Tensor
+    ) -> torch.Tensor:
         spectrum = torch.stft(
             x.float(), fft, hop_length=hop, win_length=win, window=window, return_complex=True
         )

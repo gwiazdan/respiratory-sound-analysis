@@ -1,15 +1,42 @@
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 import numpy as np
 import pywt
-from scipy.ndimage import uniform_filter1d
+from scipy.ndimage import minimum_filter1d, uniform_filter1d
 from scipy.signal import butter, sosfiltfilt
+
+LimiterMode = Literal["none", "envelope", "tanh", "clip"]
+_VALID_LIMITERS: tuple[LimiterMode, ...] = ("none", "envelope", "tanh", "clip")
 
 
 def _format_tag_number(value: float) -> str:
     return f"{value:g}".replace(".", "p")
+
+
+def _envelope_limit(
+    y: np.ndarray,
+    ceiling: float,
+    win_len: int,
+    kernel: np.ndarray,
+) -> np.ndarray:
+    """Zero-phase lookahead gain-curve limiter guaranteeing |out| <= ceiling everywhere.
+
+    Uses symmetric minimum-gain dilation of width ``win_len = 2*H + 1`` followed by
+    convolution with a unit-sum Hann window of the exact same support. Because
+    ``min_gain[n - m] <= raw_gain[n]`` for all ``|m| <= H`` (including edge-padded
+    boundaries), their convex combination strictly satisfies ``gain[n] * |y[n]| <= ceiling``
+    while remaining C1-smooth and identity (``gain = 1``) outside peak neighbourhoods.
+    """
+    abs_y = np.abs(y)
+    if abs_y.size == 0 or float(np.max(abs_y)) <= ceiling:
+        return y
+    raw_gain = np.where(abs_y > ceiling, ceiling / np.maximum(abs_y, 1e-12), 1.0)
+    min_gain = minimum_filter1d(raw_gain, size=win_len, mode="nearest")
+    half = win_len // 2
+    smooth_gain = np.convolve(np.pad(min_gain, half, mode="edge"), kernel, mode="valid")
+    return np.asarray(y * smooth_gain, dtype=np.float64)
 
 
 @runtime_checkable
@@ -33,29 +60,73 @@ class AudioNormalizer(Protocol):
 
 
 class _BaseAudioNormalizer:
-    """Shared zero-phase high-pass filter and C1-smooth tanh soft-knee limiter."""
+    """Shared zero-phase high-pass filter and configurable peak limiter."""
 
     def __init__(
         self,
         sr: int = 4000,
         f_hp: float = 80.0,
         target_rms: float = 0.05,
-        soft_knee: float | None = 0.5,
-        ceiling: float = 0.99,
+        limiter: LimiterMode | None = None,
+        soft_knee: float | None = None,
+        ceiling: float | None = 0.99,
+        lookahead_ms: float = 20.0,
         max_gain: float = 1e4,
     ) -> None:
         self.sr = int(sr)
         self.f_hp = float(f_hp)
         self.target_rms = float(target_rms)
-        self.soft_knee = None if soft_knee is None else float(soft_knee)
-        self.ceiling = float(ceiling)
         self.max_gain = float(max_gain)
-        if self.ceiling <= 0.0:
-            raise ValueError("ceiling must be strictly positive.")
-        if self.soft_knee is not None and not (0.0 < self.soft_knee < self.ceiling):
-            raise ValueError("soft_knee must satisfy 0 < soft_knee < ceiling when set.")
         if self.max_gain <= 0.0:
             raise ValueError("max_gain must be strictly positive.")
+
+        resolved_limiter: LimiterMode
+        if limiter is None:
+            resolved_limiter = "tanh" if soft_knee is not None else "none"
+        else:
+            if limiter not in _VALID_LIMITERS:
+                raise ValueError(f"limiter must be one of {_VALID_LIMITERS}, got {limiter!r}.")
+            resolved_limiter = limiter
+        self.limiter: LimiterMode = resolved_limiter
+
+        self.soft_knee: float | None = None
+        self.ceiling: float | None = None
+        self.lookahead_ms: float | None = None
+        self._env_win_len: int = 0
+        self._env_kernel: np.ndarray | None = None
+
+        if self.limiter == "none":
+            if soft_knee is not None:
+                raise ValueError("soft_knee cannot be set when limiter='none'.")
+        elif self.limiter == "clip":
+            if soft_knee is not None:
+                raise ValueError("soft_knee cannot be set when limiter='clip'.")
+            if ceiling is None or float(ceiling) <= 0.0:
+                raise ValueError("ceiling must be strictly positive when limiter='clip'.")
+            self.ceiling = float(ceiling)
+        elif self.limiter == "tanh":
+            if ceiling is None or float(ceiling) <= 0.0:
+                raise ValueError("ceiling must be strictly positive when limiter='tanh'.")
+            self.ceiling = float(ceiling)
+            knee = 0.5 if soft_knee is None else float(soft_knee)
+            if not (0.0 < knee < self.ceiling):
+                raise ValueError(
+                    "soft_knee must satisfy 0 < soft_knee < ceiling when limiter='tanh'."
+                )
+            self.soft_knee = knee
+        elif self.limiter == "envelope":
+            if soft_knee is not None:
+                raise ValueError("soft_knee cannot be set when limiter='envelope'.")
+            if ceiling is None or float(ceiling) <= 0.0:
+                raise ValueError("ceiling must be strictly positive when limiter='envelope'.")
+            if float(lookahead_ms) <= 0.0:
+                raise ValueError("lookahead_ms must be strictly positive when limiter='envelope'.")
+            self.ceiling = float(ceiling)
+            self.lookahead_ms = float(lookahead_ms)
+            win_len = max(3, round(self.sr * (self.lookahead_ms / 1000.0)) | 1)
+            kernel = np.hanning(win_len + 2)[1:-1]
+            self._env_win_len = win_len
+            self._env_kernel = np.asarray(kernel / kernel.sum(), dtype=np.float64)
 
         self.sos_hp = butter(4, self.f_hp, btype="highpass", fs=self.sr, output="sos")
         # Minimum length required by scipy.signal.sosfiltfilt (3 * (2 * n_sections + 1)).
@@ -66,31 +137,49 @@ class _BaseAudioNormalizer:
             "sr": self.sr,
             "f_hp": self.f_hp,
             "target_rms": self.target_rms,
+            "limiter": self.limiter,
             "soft_knee": self.soft_knee,
             "ceiling": self.ceiling,
+            "lookahead_ms": self.lookahead_ms,
             "max_gain": self.max_gain,
         }
 
     def _limiter_tag_suffix(self) -> str:
+        if self.limiter == "none":
+            return "_nolim"
         suffix = ""
-        if self.soft_knee is not None:
+        if self.limiter == "tanh" and self.soft_knee is not None:
             suffix += f"_sk{_format_tag_number(self.soft_knee)}"
-        if not np.isclose(self.ceiling, 0.99):
+        elif self.limiter == "envelope" and self.lookahead_ms is not None:
+            suffix += f"_env{_format_tag_number(self.lookahead_ms)}"
+        if self.ceiling is not None and not np.isclose(self.ceiling, 0.99):
             suffix += f"_c{_format_tag_number(self.ceiling)}"
         return suffix
 
     def _limit(self, y: np.ndarray) -> np.ndarray:
-        """Apply hard clipping (soft_knee=None) or a C1-smooth tanh soft-knee limiter."""
-        if self.soft_knee is None:
-            return np.asarray(np.clip(y, -self.ceiling, self.ceiling))
+        """Apply the configured peak limiter (none, zero-phase envelope, tanh, or hard clip)."""
+        if self.limiter == "none":
+            return y
+        ceiling = self.ceiling
+        if ceiling is None:
+            return y
+        if self.limiter == "clip":
+            return np.asarray(np.clip(y, -ceiling, ceiling))
+        if self.limiter == "envelope":
+            if self._env_kernel is None:
+                return y
+            return _envelope_limit(y, ceiling, self._env_win_len, self._env_kernel)
+        knee = self.soft_knee
+        if knee is None:
+            return np.asarray(np.clip(y, -ceiling, ceiling))
         abs_y = np.abs(y)
-        over = abs_y > self.soft_knee
+        over = abs_y > knee
         if not np.any(over):
             return y
         out = y.copy()
-        headroom = self.ceiling - self.soft_knee
+        headroom = ceiling - knee
         out[over] = np.sign(y[over]) * (
-            self.soft_knee + headroom * np.tanh((abs_y[over] - self.soft_knee) / headroom)
+            knee + headroom * np.tanh((abs_y[over] - knee) / headroom)
         )
         return out
 
@@ -142,11 +231,13 @@ def _robust_mad_scale(signal: np.ndarray) -> tuple[float, float]:
 
 
 class AudioPreprocessor(_BaseAudioNormalizer):
-    """Zero-phase 80 Hz high-pass filter, 100-400 Hz band-RMS normalisation, and soft limiting.
+    """Zero-phase 80 Hz high-pass filter, 100-400 Hz band-RMS normalisation, and optional limiting.
 
     Removes sub-acoustic rumble / DC offset and brings recordings from heterogeneous
-    stethoscopes onto a common working amplitude scale while preserving short high-amplitude
-    impulses (such as fine and coarse crackles) via a C1-smooth ``tanh`` soft-knee limiter.
+    stethoscopes onto a common working amplitude scale. Defaults to ``limiter="none"``
+    (zero harmonic distortion for float32/float16 classifiers), while ``limiter="envelope"``
+    provides a zero-phase lookahead gain-curve limiter for bounded ``[-ceiling, ceiling]``
+    denoiser inputs.
     """
 
     def __init__(
@@ -157,16 +248,20 @@ class AudioPreprocessor(_BaseAudioNormalizer):
         f_high: float = 400.0,
         target_rms: float = 0.025,
         frame_ms: float = 50.0,
-        soft_knee: float | None = 0.5,
-        ceiling: float = 0.99,
+        limiter: LimiterMode | None = None,
+        soft_knee: float | None = None,
+        ceiling: float | None = 0.99,
+        lookahead_ms: float = 20.0,
         max_gain: float = 1e4,
     ) -> None:
         super().__init__(
             sr=sr,
             f_hp=f_hp,
             target_rms=target_rms,
+            limiter=limiter,
             soft_knee=soft_knee,
             ceiling=ceiling,
+            lookahead_ms=lookahead_ms,
             max_gain=max_gain,
         )
         self.f_low = float(f_low)
@@ -187,8 +282,10 @@ class AudioPreprocessor(_BaseAudioNormalizer):
             "f_high": self.f_high,
             "target_rms": self.target_rms,
             "frame_ms": self.frame_ms,
+            "limiter": self.limiter,
             "soft_knee": self.soft_knee,
             "ceiling": self.ceiling,
+            "lookahead_ms": self.lookahead_ms,
             "max_gain": self.max_gain,
         }
 
@@ -211,11 +308,11 @@ class AudioPreprocessor(_BaseAudioNormalizer):
             return audio.copy()
 
         if audio.size >= self._min_filter_len:
-            y_clean = sosfiltfilt(self.sos_hp, audio)
-            y_band = sosfiltfilt(self.sos_band, y_clean)
+            y_clean = np.asarray(sosfiltfilt(self.sos_hp, audio), dtype=np.float64)
+            y_band = np.asarray(sosfiltfilt(self.sos_band, y_clean), dtype=np.float64)
         else:
             # Ultra-short clip: remove DC offset so gain estimation remains well-defined.
-            y_clean = audio - float(np.mean(audio))
+            y_clean = audio.astype(np.float64) - float(np.mean(audio))
             y_band = y_clean
 
         band_rms = _trimmed_frame_rms(y_band, self.frame_len, p_low=30.0, p_high=85.0)
@@ -223,7 +320,7 @@ class AudioPreprocessor(_BaseAudioNormalizer):
 
 
 class FullBandRMSPreprocessor(_BaseAudioNormalizer):
-    """HP 80 Hz + full-band (80-2000 Hz) trimmed-frame RMS normalisation and soft limiting."""
+    """HP 80 Hz + full-band (80-2000 Hz) trimmed-frame RMS normalisation and optional limiting."""
 
     def __init__(
         self,
@@ -233,16 +330,20 @@ class FullBandRMSPreprocessor(_BaseAudioNormalizer):
         frame_ms: float = 50.0,
         p_low: float = 30.0,
         p_high: float = 85.0,
-        soft_knee: float | None = 0.5,
-        ceiling: float = 0.99,
+        limiter: LimiterMode | None = None,
+        soft_knee: float | None = None,
+        ceiling: float | None = 0.99,
+        lookahead_ms: float = 20.0,
         max_gain: float = 1e4,
     ) -> None:
         super().__init__(
             sr=sr,
             f_hp=f_hp,
             target_rms=target_rms,
+            limiter=limiter,
             soft_knee=soft_knee,
             ceiling=ceiling,
+            lookahead_ms=lookahead_ms,
             max_gain=max_gain,
         )
         self.frame_ms = float(frame_ms)
@@ -277,23 +378,27 @@ class FullBandRMSPreprocessor(_BaseAudioNormalizer):
 
 
 class RobustMADPreprocessor(_BaseAudioNormalizer):
-    """HP 80 Hz + frame-free sample-level Median/MAD normalisation and soft limiting."""
+    """HP 80 Hz + frame-free sample-level Median/MAD normalisation and optional limiting."""
 
     def __init__(
         self,
         sr: int = 4000,
         f_hp: float = 80.0,
         target_rms: float = 0.05,
-        soft_knee: float | None = 0.5,
-        ceiling: float = 0.99,
+        limiter: LimiterMode | None = None,
+        soft_knee: float | None = None,
+        ceiling: float | None = 0.99,
+        lookahead_ms: float = 20.0,
         max_gain: float = 1e4,
     ) -> None:
         super().__init__(
             sr=sr,
             f_hp=f_hp,
             target_rms=target_rms,
+            limiter=limiter,
             soft_knee=soft_knee,
             ceiling=ceiling,
+            lookahead_ms=lookahead_ms,
             max_gain=max_gain,
         )
 
@@ -325,16 +430,20 @@ class GatedLoudnessPreprocessor(_BaseAudioNormalizer):
         hop_ms: float = 100.0,
         abs_gate_db: float = -70.0,
         rel_gate_db: float = -10.0,
-        soft_knee: float | None = 0.5,
-        ceiling: float = 0.99,
+        limiter: LimiterMode | None = None,
+        soft_knee: float | None = None,
+        ceiling: float | None = 0.99,
+        lookahead_ms: float = 20.0,
         max_gain: float = 1e4,
     ) -> None:
         super().__init__(
             sr=sr,
             f_hp=f_hp,
             target_rms=target_rms,
+            limiter=limiter,
             soft_knee=soft_knee,
             ceiling=ceiling,
+            lookahead_ms=lookahead_ms,
             max_gain=max_gain,
         )
         self.block_ms = float(block_ms)
@@ -403,16 +512,20 @@ class SlowEnvelopeAGCPreprocessor(_BaseAudioNormalizer):
         target_rms: float = 0.05,
         window_ms: float = 1000.0,
         floor_percentile: float = 25.0,
-        soft_knee: float | None = 0.5,
-        ceiling: float = 0.99,
+        limiter: LimiterMode | None = None,
+        soft_knee: float | None = None,
+        ceiling: float | None = 0.99,
+        lookahead_ms: float = 20.0,
         max_gain: float = 1e4,
     ) -> None:
         super().__init__(
             sr=sr,
             f_hp=f_hp,
             target_rms=target_rms,
+            limiter=limiter,
             soft_knee=soft_knee,
             ceiling=ceiling,
+            lookahead_ms=lookahead_ms,
             max_gain=max_gain,
         )
         self.window_ms = float(window_ms)
@@ -457,7 +570,7 @@ class SlowEnvelopeAGCPreprocessor(_BaseAudioNormalizer):
 
 
 class WaveletSubbandPreprocessor(_BaseAudioNormalizer):
-    """HP 80 Hz + soft-clamped DWT octave subband loudness equalization and soft limiting.
+    """HP 80 Hz + soft-clamped DWT octave subband loudness equalization and optional limiting.
 
     Partially compensates frequency-dependent stethoscope transfer functions (e.g., high-band
     rolloff above 400 Hz) via bounded per-octave DWT gain (``alpha`` damping + ``±max_band_gain_db``
@@ -474,16 +587,20 @@ class WaveletSubbandPreprocessor(_BaseAudioNormalizer):
         max_band_gain_db: float = 9.0,
         alpha: float = 0.5,
         frame_ms: float = 50.0,
-        soft_knee: float | None = 0.5,
-        ceiling: float = 0.99,
+        limiter: LimiterMode | None = None,
+        soft_knee: float | None = None,
+        ceiling: float | None = 0.99,
+        lookahead_ms: float = 20.0,
         max_gain: float = 1e4,
     ) -> None:
         super().__init__(
             sr=sr,
             f_hp=f_hp,
             target_rms=target_rms,
+            limiter=limiter,
             soft_knee=soft_knee,
             ceiling=ceiling,
+            lookahead_ms=lookahead_ms,
             max_gain=max_gain,
         )
         self.wavelet = str(wavelet)
@@ -573,17 +690,58 @@ class WaveletSubbandPreprocessor(_BaseAudioNormalizer):
 
 
 def default_preprocessor() -> AudioPreprocessor:
-    """Canonical project-wide AudioPreprocessor (4 kHz, HP 80 Hz, 100-400 Hz RMS -> 0.025, tanh soft-knee 0.5)."""
-    return AudioPreprocessor()
+    """Canonical classifier/EDA AudioPreprocessor (4 kHz, HP 80 Hz, 100-400 Hz RMS -> 0.025, no limiter)."""
+    return AudioPreprocessor(limiter="none")
 
 
-def build_normalization_suite() -> dict[str, AudioNormalizer]:
-    """Return the 6 blind per-recording loudness normalizers compared in notebook 07."""
+def denoising_preprocessor() -> AudioPreprocessor:
+    """Canonical denoiser AudioPreprocessor (4 kHz, HP 80 Hz, 100-400 Hz RMS -> 0.025, 20 ms envelope limiter to 0.99)."""
+    return AudioPreprocessor(limiter="envelope", ceiling=0.99, lookahead_ms=20.0)
+
+
+def build_normalization_suite(
+    limiter: LimiterMode = "none",
+    *,
+    soft_knee: float | None = None,
+    ceiling: float | None = 0.99,
+    lookahead_ms: float = 20.0,
+) -> dict[str, AudioNormalizer]:
+    """Return the 6 blind per-recording loudness normalizers compared in notebook 07b."""
     return {
-        "band_rms_soft (baseline)": default_preprocessor(),
-        "fullband_rms_soft": FullBandRMSPreprocessor(),
-        "mad_soft": RobustMADPreprocessor(),
-        "gated_lufs_soft": GatedLoudnessPreprocessor(),
-        "agc_soft": SlowEnvelopeAGCPreprocessor(),
-        "dwt_subband_soft": WaveletSubbandPreprocessor(),
+        "band_rms_soft (baseline)": AudioPreprocessor(
+            limiter=limiter,
+            soft_knee=soft_knee,
+            ceiling=ceiling,
+            lookahead_ms=lookahead_ms,
+        ),
+        "fullband_rms_soft": FullBandRMSPreprocessor(
+            limiter=limiter,
+            soft_knee=soft_knee,
+            ceiling=ceiling,
+            lookahead_ms=lookahead_ms,
+        ),
+        "mad_soft": RobustMADPreprocessor(
+            limiter=limiter,
+            soft_knee=soft_knee,
+            ceiling=ceiling,
+            lookahead_ms=lookahead_ms,
+        ),
+        "gated_lufs_soft": GatedLoudnessPreprocessor(
+            limiter=limiter,
+            soft_knee=soft_knee,
+            ceiling=ceiling,
+            lookahead_ms=lookahead_ms,
+        ),
+        "agc_soft": SlowEnvelopeAGCPreprocessor(
+            limiter=limiter,
+            soft_knee=soft_knee,
+            ceiling=ceiling,
+            lookahead_ms=lookahead_ms,
+        ),
+        "dwt_subband_soft": WaveletSubbandPreprocessor(
+            limiter=limiter,
+            soft_knee=soft_knee,
+            ceiling=ceiling,
+            lookahead_ms=lookahead_ms,
+        ),
     }

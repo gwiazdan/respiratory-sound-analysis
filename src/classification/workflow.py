@@ -4,9 +4,6 @@
   of each trained denoiser, with the cache key of each (:func:`src.runtime.variant_key`),
 * :func:`prepare_audio` - the 4 kHz ``.npy`` file of every recording for every variant,
   denoising once and reusing the cache afterwards.
-
-Classifiers read :func:`src.audio.default_preprocessor` output (no limiter); denoisers are
-trained and run on :func:`src.audio.denoising_preprocessor` output (20 ms envelope limiter).
 """
 
 from __future__ import annotations
@@ -25,24 +22,40 @@ from src.runtime import denoiser_run, variant_key
 RAW = "bez odszumiania"  # name of the variant without denoising (notebook tables are Polish)
 DENOISERS = ("wave-u-net", "manner", "cmgan")
 
+
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
 #: variant name -> (denoiser run folder in ``models/`` or ``None``, cache / results key)
 Variants = dict[str, tuple[str | None, str]]
+
+
+def _resolve_denoising_preprocessor(
+    preprocessor: AudioNormalizer | None,
+    denoising_preprocessor: AudioNormalizer | _UnsetType | None,
+) -> AudioNormalizer | None:
+    if isinstance(denoising_preprocessor, _UnsetType):
+        return preprocessor
+    return denoising_preprocessor
 
 
 def audio_variants(
     preprocessor: AudioNormalizer | None,
     models_dir: Path,
     denoisers: Sequence[str] = DENOISERS,
-    denoising_preprocessor: AudioNormalizer | None = None,
+    denoising_preprocessor: AudioNormalizer | _UnsetType | None = _UNSET,
 ) -> Variants:
     """Original audio plus every denoiser in ``denoisers`` that has ``best.pt``.
 
-    The original variant is ``preprocessor`` output (:func:`src.audio.default_preprocessor`).
-    Denoisers are the runs of notebook 05, trained on ``denoising_preprocessor`` output
-    (:func:`src.audio.denoising_preprocessor`; ``None`` = ``preprocessor``), so their run
-    folder and cache key carry that preprocessor's tag. Missing ones are skipped with a message.
+    The original variant uses ``preprocessor`` (e.g. :func:`src.audio.default_preprocessor`
+    without a limiter). Denoisers use ``denoising_preprocessor`` (defaulting to
+    ``preprocessor`` if omitted), matching the runs trained by notebook 05
+    (:func:`src.runtime.denoiser_run`); missing ones are skipped with a message.
     """
-    den_pre = denoising_preprocessor if denoising_preprocessor is not None else preprocessor
+    den_pre = _resolve_denoising_preprocessor(preprocessor, denoising_preprocessor)
     variants: Variants = {RAW: (None, variant_key(None, models_dir, preprocessor))}
     for model in denoisers:
         name, run = model.replace("-", "_"), denoiser_run(model, den_pre)
@@ -60,16 +73,17 @@ def prepare_audio(
     models_dir: Path,
     preprocessor: AudioNormalizer | None,
     device: str | torch.device,
-    denoising_preprocessor: AudioNormalizer | None = None,
+    denoising_preprocessor: AudioNormalizer | _UnsetType | None = _UNSET,
 ) -> dict[str, list[Path]]:
     """Processed 4 kHz audio of every recording for every variant (cached in ``audio_cache``).
 
-    The original variant is ``preprocessor`` output; denoised variants are the denoiser applied
-    to ``denoising_preprocessor`` output (``None`` = ``preprocessor``), read from its cache when
-    present. A denoiser is loaded only when its cache is missing.
+    When ``denoising_preprocessor`` matches ``preprocessor``, the original variant is reused
+    as denoiser input instead of decoding every ``.wav`` again. Otherwise denoisers read the
+    cache folder for ``denoising_preprocessor`` if present, or preprocess directly with
+    ``denoising_preprocessor``. A denoiser is loaded only when its cache is missing.
     """
-    den_pre = denoising_preprocessor if denoising_preprocessor is not None else preprocessor
-    denoiser_input = audio_cache / variant_key(None, models_dir, den_pre)
+    den_pre = _resolve_denoising_preprocessor(preprocessor, denoising_preprocessor)
+    denoiser_input_dir = audio_cache / variant_key(None, models_dir, den_pre)
     files: dict[str, list[Path]] = {}
     for name, (run, key) in variants.items():
         cache_dir = audio_cache / key
@@ -78,14 +92,14 @@ def prepare_audio(
         if run is not None and not has_audio_dir(cache_dir, wav_paths):
             model = load_model(models_dir / run / "best.pt", device=str(device))
             process = partial(enhance_signal, model)
+        active_pre = preprocessor if run is None else den_pre
+        source_dir = denoiser_input_dir if run is not None and denoiser_input_dir.is_dir() else None
         files[name] = save_processed_audio(
             wav_paths,
             cache_dir,
             process,
-            audio_preprocessor=preprocessor if run is None else den_pre,
-            source_audio_dir=denoiser_input
-            if run is not None and denoiser_input.is_dir()
-            else None,
+            audio_preprocessor=active_pre,
+            source_audio_dir=source_dir,
         )
         del model, process
         gc.collect()

@@ -34,6 +34,7 @@ from src.classification.training import (
     TrainConfig,
     TrainResult,
     fit,
+    resolve_sample_weights,
     seed_everything,
     weighted_bce,
 )
@@ -263,8 +264,13 @@ def extract_features(
 # --------------------------------------------------------------------------- #
 # Datasets
 # --------------------------------------------------------------------------- #
-class CropDataset(TorchDataset[tuple[torch.Tensor, torch.Tensor]]):
-    """``.npy`` arrays (audio or frame vectors) with labels; random crops along axis 0."""
+_CropItem = (
+    tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+)
+
+
+class CropDataset(TorchDataset[_CropItem]):
+    """``.npy`` arrays (audio or frame vectors) with labels and optional sample weights."""
 
     def __init__(
         self,
@@ -272,18 +278,22 @@ class CropDataset(TorchDataset[tuple[torch.Tensor, torch.Tensor]]):
         labels: np.ndarray,
         crop: int | None = None,
         transform: Callable[[np.ndarray], np.ndarray] | None = None,
+        weights: np.ndarray | None = None,
     ) -> None:
         if len(files) != len(labels):
             raise ValueError("files and labels must have the same length.")
+        if weights is not None and len(weights) != len(files):
+            raise ValueError("weights and files must have the same length.")
         self.files = list(files)
         self.labels = torch.as_tensor(labels, dtype=torch.float32)
+        self.weights = torch.as_tensor(weights, dtype=torch.float32) if weights is not None else None
         self.crop = crop
         self.transform = transform
 
     def __len__(self) -> int:
         return len(self.files)
 
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, index: int) -> _CropItem:
         array = np.load(self.files[index], mmap_mode="r")
         if self.transform is not None:
             array = self.transform(np.asarray(array, dtype=np.float32))
@@ -293,24 +303,34 @@ class CropDataset(TorchDataset[tuple[torch.Tensor, torch.Tensor]]):
         elif self.crop is not None and len(array) > self.crop:
             start = int(torch.randint(0, len(array) - self.crop + 1, ()).item())
             array = array[start : start + self.crop]
-        return torch.from_numpy(np.asarray(array, dtype=np.float32)), self.labels[index]
+        tensor = torch.from_numpy(np.asarray(array, dtype=np.float32))
+        if self.weights is not None:
+            return tensor, self.labels[index], self.weights[index]
+        return tensor, self.labels[index]
 
 
 def collate_sequences(
-    batch: list[tuple[torch.Tensor, torch.Tensor]],
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Zero-pad along axis 0; returns data, lengths and labels."""
-    lengths = torch.tensor([max(len(item), 1) for item, _ in batch])
+    batch: list[_CropItem],
+) -> (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+):
+    """Zero-pad along axis 0; returns data, lengths, labels (and optional weights)."""
+    lengths = torch.tensor([max(len(item[0]), 1) for item in batch])
     shape = (len(batch), int(lengths.max()), *batch[0][0].shape[1:])
     data = torch.zeros(shape)
-    for row, (item, _) in enumerate(batch):
-        data[row, : len(item)] = item
-    return data, lengths, torch.stack([label for _, label in batch])
+    for row, item in enumerate(batch):
+        data[row, : len(item[0])] = item[0]
+    labels = torch.stack([item[1] for item in batch])
+    if len(batch[0]) == 3:
+        weights = torch.stack([item[2] for item in batch])  # type: ignore[misc]
+        return data, lengths, labels, weights
+    return data, lengths, labels
 
 
 def sequence_loader(
     dataset: CropDataset, batch_size: int, shuffle: bool, workers: int, seed: int = 0
-) -> DataLoader[tuple[torch.Tensor, torch.Tensor]]:
+) -> DataLoader[_CropItem]:
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -379,6 +399,8 @@ def train_head(
     progress: bool = True,
     *,
     frame_seconds: float,
+    train_domains: Sequence[str] | np.ndarray | None = None,
+    train_groups: Sequence[str] | np.ndarray | None = None,
 ) -> TrainResult:
     """Frozen encoder: train only the pooling head on precomputed frame vectors.
 
@@ -389,6 +411,7 @@ def train_head(
     cfg = train_config or TrainConfig()
     seed_everything(cfg.seed)
     device = configure_torch_gpu(cfg.device)
+    sample_weights = resolve_sample_weights(train_labels, cfg, train_domains, train_groups)
 
     if isinstance(train_features, VRAMSequenceStore):
         dim = int(train_features.trailing_shape[0])
@@ -415,7 +438,7 @@ def train_head(
 
     head = PoolingHead(dim, config).to(device)
     crop = round(cfg.crop_seconds / frame_seconds)
-    loader: DataLoader[tuple[torch.Tensor, torch.Tensor]] | VRAMBatchLoader
+    loader: DataLoader[_CropItem] | VRAMBatchLoader
     if train_store is not None:
         loader = VRAMBatchLoader(
             train_store,
@@ -424,10 +447,16 @@ def train_head(
             crop=crop,
             shuffle=True,
             seed=cfg.seed,
+            weights=sample_weights,
         )
     else:
         loader = sequence_loader(
-            CropDataset(cast(Sequence[Path], train_features), train_labels, crop),
+            CropDataset(
+                cast(Sequence[Path], train_features),
+                train_labels,
+                crop,
+                weights=sample_weights,
+            ),
             cfg.batch_size,
             True,
             cfg.num_workers,
@@ -444,7 +473,7 @@ def train_head(
     history, best = fit(
         head,
         step,
-        loader,
+        loader,  # type: ignore[arg-type]
         optimizer,
         weighted_bce(train_labels, device),
         lambda: predict_features(head, val_source, batch_size=max(cfg.val_batch_size, 256)),

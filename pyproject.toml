@@ -1,7 +1,7 @@
 [project]
 name = "respiratory-sound-analysis"
 version = "0.0.1"
-description = "Acoustic detection and classification of respiratory cycle anomalies (wheezes & crackles) using Deep Learning. B.Sc. Thesis Project @ WUT."
+description = "Acoustic detection and multi-label classification of adventitious respiratory sounds (crackles, wheezes, rhonchi) at whole-recording level using Deep Learning and Signal Processing. B.Sc. Thesis Project @ WUT."
 readme = "README.md"
 authors = [
     { name = "gwiazdan", email = "norbert.gwiazda@icloud.com" },

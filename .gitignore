@@ -5,10 +5,13 @@
 
 
 # ==========================================
-# Python
+# Python & Tooling Caches
 # ==========================================
 **/__pycache__/
 src/respiratory_sound_analysis.egg-info
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
 
 
 # ==========================================
@@ -26,4 +29,3 @@ reports/figures/
 .vscode/
 thesis/build/
 *.swp
-2

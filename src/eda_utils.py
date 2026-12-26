@@ -11,12 +11,16 @@ from pathlib import Path
 from typing import Any
 
 import librosa
+import matplotlib.font_manager as fm
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import scipy.stats as stats
+import seaborn as sns
 import soundfile as sf
 from joblib import Parallel, delayed
 from matplotlib.figure import Figure
+from matplotlib.font_manager import FontProperties
 from scipy.signal import resample_poly, welch
 from statsmodels.stats.multitest import multipletests
 
@@ -43,6 +47,76 @@ BAND_ENERGY_COLUMNS: tuple[str, ...] = (
 )
 
 
+def configure_publication_style(
+    preferred_families: tuple[str, ...] = (
+        "IBM Plex Sans",
+        "Liberation Sans",
+        "DejaVu Sans",
+    ),
+) -> tuple[FontProperties, FontProperties, FontProperties, FontProperties]:
+    """Configure unified publication-grade typography and clean Matplotlib/Seaborn aesthetics.
+
+    Selects the first locally installed sans-serif family from ``preferred_families``
+    (defaulting to ``IBM Plex Sans``, which has complete Polish diacritic and mathematical
+    symbol coverage with zero network dependency), applies it globally across ticks, labels,
+    legends, and annotations, and returns ``(regular, medium, bold, heavy)`` ``FontProperties``
+    handles sized for readability when embedded at A4 thesis width.
+    """
+    installed = {f.name for f in fm.fontManager.ttflist}
+    family = next((name for name in preferred_families if name in installed), "DejaVu Sans")
+
+    sns.set_theme(
+        style="whitegrid",
+        rc={
+            "font.family": "sans-serif",
+            "font.sans-serif": [family, "DejaVu Sans"],
+            "font.size": 11.5,
+            "axes.titlesize": 12.5,
+            "axes.titleweight": "semibold",
+            "axes.titlepad": 10.0,
+            "axes.labelsize": 13.0,
+            "axes.labelweight": "medium",
+            "axes.labelpad": 8.0,
+            "axes.labelcolor": "#0f172a",
+            "axes.edgecolor": "#334155",
+            "axes.linewidth": 0.9,
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "axes.unicode_minus": True,
+            "xtick.labelsize": 11.5,
+            "ytick.labelsize": 11.5,
+            "xtick.color": "#1e293b",
+            "ytick.color": "#1e293b",
+            "xtick.major.pad": 5.0,
+            "ytick.major.pad": 5.0,
+            "legend.fontsize": 11.0,
+            "legend.title_fontsize": 11.5,
+            "legend.frameon": True,
+            "legend.framealpha": 0.92,
+            "legend.edgecolor": "#cbd5e1",
+            "grid.color": "#cbd5e1",
+            "grid.alpha": 0.55,
+            "grid.linewidth": 0.65,
+            "grid.linestyle": "--",
+            "text.color": "#0f172a",
+            "figure.facecolor": "white",
+            "axes.facecolor": "white",
+            "savefig.facecolor": "white",
+            "pdf.fonttype": 42,
+            "ps.fonttype": 42,
+            "mathtext.fontset": "dejavusans",
+        },
+    )
+    plt.rcParams["pdf.fonttype"] = 42
+    plt.rcParams["ps.fonttype"] = 42
+
+    regular = FontProperties(family=family, weight=400)
+    medium = FontProperties(family=family, weight=500)
+    bold = FontProperties(family=family, weight=600)
+    heavy = FontProperties(family=family, weight=700)
+    return regular, medium, bold, heavy
+
+
 def save_figure(
     fig: Figure,
     dataset_slug: str,
@@ -62,6 +136,7 @@ def save_figure(
         format="pdf",
         dpi=dpi,
         bbox_inches="tight",
+        pad_inches=0.06,
         facecolor="white",
     )
     return out_path

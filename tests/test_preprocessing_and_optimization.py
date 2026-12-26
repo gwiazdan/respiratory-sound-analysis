@@ -529,6 +529,15 @@ def test_runtime_helpers_and_variant_key(tmp_path: Path) -> None:
     assert key.count(den_pre.cache_tag) == 1
     assert pre.cache_tag not in key
 
+    from src.classification.workflow import RAW, audio_variants
+
+    variants = audio_variants(pre, tmp_path, ("wave-u-net",), denoising_preprocessor=den_pre)
+    assert variants[RAW] == (None, f"raw_{pre.cache_tag}")
+    assert variants["wave_u_net"] == (run, key)
+    variants_off = audio_variants(None, tmp_path, ("cmgan",), denoising_preprocessor=None)
+    assert variants_off[RAW] == (None, "raw")
+    assert variants_off["cmgan"][0] == "cmgan"
+
     assert auto_num_workers(4) >= 0
     configure_torch_gpu("cpu")
     model = MelCNN(MelCNNConfig())

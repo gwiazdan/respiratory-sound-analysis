@@ -3,12 +3,15 @@
 Parts of `src/denoising/` and `src/classification/` are ports of the following MIT-licensed
 projects. Their copyright notices and licence text are reproduced below as the licence requires.
 
-| Our module | Original project |
-|---|---|
-| `src/denoising/cmgan.py` | [ruizhecao96/CMGAN](https://github.com/ruizhecao96/CMGAN) |
-| `src/denoising/manner.py` | [winddori2002/MANNER](https://github.com/winddori2002/MANNER) |
-| `src/denoising/audio_tagging.py` (`Cnn14`) | [qiuqiangkong/audioset_tagging_cnn](https://github.com/qiuqiangkong/audioset_tagging_cnn) (PANNs) |
-| `src/classification/audio_jepa_model/` | [ltuncay/Audio-JEPA-base](https://huggingface.co/ltuncay/Audio-JEPA-base) ([LudovicTuncay/Audio-JEPA](https://github.com/LudovicTuncay/Audio-JEPA)) |
+| Our module | Original project | Licence file |
+|---|---|---|
+| `src/denoising/cmgan.py` | [ruizhecao96/CMGAN](https://github.com/ruizhecao96/CMGAN) | Reproduced below (MIT) |
+| `src/denoising/manner.py` | [winddori2002/MANNER](https://github.com/winddori2002/MANNER) | Reproduced below (MIT) |
+| `src/denoising/audio_tagging.py` (`Cnn14`) | [qiuqiangkong/audioset_tagging_cnn](https://github.com/qiuqiangkong/audioset_tagging_cnn) (PANNs) | Reproduced below (MIT) |
+| `src/classification/beats_model/` | [microsoft/unilm (BEATs)](https://github.com/microsoft/unilm/tree/master/beats) | [`src/classification/beats_model/LICENSE`](src/classification/beats_model/LICENSE) (MIT) |
+| `src/classification/atst_model/` | [Audio-WestlakeU/ATST-Frame](https://github.com/Audio-WestlakeU/ATST-Frame) | [`src/classification/atst_model/LICENSE`](src/classification/atst_model/LICENSE) (MIT) |
+| `src/classification/opera_model/` | [evelyn0414/OPERA](https://github.com/evelyn0414/OPERA) | [`src/classification/opera_model/LICENSE`](src/classification/opera_model/LICENSE) (MIT) |
+| `src/classification/audio_jepa_model/` | [ltuncay/Audio-JEPA-base](https://huggingface.co/ltuncay/Audio-JEPA-base) ([LudovicTuncay/Audio-JEPA](https://github.com/LudovicTuncay/Audio-JEPA)) | Reproduced below (MIT) |
 
 Pretrained weights (e.g. `Cnn14_mAP=0.431.pth`, `audio_jepa_base.safetensors`) and datasets
 (ICBHI 2017, HF_Lung, SPRSound, MUSAN) are not part of this repository and are subject to

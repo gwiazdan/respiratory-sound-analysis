@@ -13,6 +13,7 @@ from src.eda_utils import (
     compare_groups_stats,
     compute_band_energy_shares,
     compute_group_psd_summary,
+    configure_publication_style,
     contingency_summary_table,
     extract_audio_integrity_batch,
     outlier_sensitivity_table,
@@ -194,3 +195,16 @@ def test_contingency_summary_table_basic() -> None:
     res = contingency_summary_table(df, [("A vs B", "a", "b")], n_resamples=200, seed=42)
     assert len(res) == 1
     assert "p_FDR" in res.columns
+
+
+def test_configure_publication_style_sets_unified_type42_typography() -> None:
+    import matplotlib.pyplot as plt
+
+    regular, medium, bold, heavy = configure_publication_style()
+    assert plt.rcParams["pdf.fonttype"] == 42
+    assert plt.rcParams["ps.fonttype"] == 42
+    assert plt.rcParams["axes.spines.top"] is False
+    assert plt.rcParams["axes.spines.right"] is False
+    assert float(plt.rcParams["axes.labelsize"]) >= 12.0
+    assert float(plt.rcParams["xtick.labelsize"]) >= 11.0
+    assert regular.get_family() == medium.get_family() == bold.get_family() == heavy.get_family()

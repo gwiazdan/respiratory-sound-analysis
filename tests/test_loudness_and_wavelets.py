@@ -40,11 +40,6 @@ class _MiniDataset(Dataset):
 
 
 def test_normalization_suite_metadata_convergence_and_edge_cases(tmp_path: Path) -> None:
-    suite = build_normalization_suite()
-    assert len(suite) == 6
-    tags = [norm.cache_tag for norm in suite.values()]
-    assert len(tags) == len(set(tags)), "Every normalizer must have a unique cache_tag."
-
     sr = 4000
     t = np.arange(sr * 4, dtype=np.float32) / sr
     # Two recordings with 25x different vesicular amplitude and opposite sub-80 Hz rumble.
@@ -58,31 +53,49 @@ def test_normalization_suite_metadata_convergence_and_edge_cases(tmp_path: Path)
     spiky = sig_quiet.copy()
     spiky[2000:2005] = 5.0
 
-    for name, norm in suite.items():
-        assert isinstance(norm, AudioNormalizer), name
-        cfg = norm.config_dict()
-        assert cfg["sr"] == 4000
-        assert variant_key(None, tmp_path, norm) == f"raw_{norm.cache_tag}"
+    all_tags: set[str] = set()
+    for mode, expected_suffix, check_ceiling in (
+        ("none", "_nolim", False),
+        ("envelope", "_env20", True),
+    ):
+        suite = build_normalization_suite(limiter=mode)
+        assert len(suite) == 6
+        tags = [norm.cache_tag for norm in suite.values()]
+        assert len(tags) == len(set(tags)), "Every normalizer must have a unique cache_tag."
+        assert all(tag.endswith(expected_suffix) for tag in tags)
+        assert all_tags.isdisjoint(tags), "Limiter modes must not collide in cache_tag."
+        all_tags.update(tags)
 
-        # Edge cases: empty, ultra-short, silence, DC, extreme spike.
-        assert norm(np.array([], dtype=np.float32)).size == 0
-        for edge in (short_12, short_128, silence, constant_dc, spiky):
-            out = norm(edge)
-            assert out.dtype == np.float32
-            assert out.shape == edge.shape
-            assert np.isfinite(out).all(), f"Non-finite output for {name}"
-            assert float(np.max(np.abs(out))) <= 0.99 + 1e-5, f"Ceiling exceeded for {name}"
+        for name, norm in suite.items():
+            assert isinstance(norm, AudioNormalizer), name
+            cfg = norm.config_dict()
+            assert cfg["sr"] == 4000
+            assert cfg["limiter"] == mode
+            assert variant_key(None, tmp_path, norm) == f"raw_{norm.cache_tag}"
 
-        # Pure digital silence stays strictly zero.
-        assert float(np.max(np.abs(norm(silence)))) == 0.0
+            # Edge cases: empty, ultra-short, silence, DC, extreme spike.
+            assert norm(np.array([], dtype=np.float32)).size == 0
+            for edge in (short_12, short_128, silence, constant_dc, spiky):
+                out = norm(edge)
+                assert out.dtype == np.float32
+                assert out.shape == edge.shape
+                assert np.isfinite(out).all(), f"Non-finite output for {name} ({mode})"
+                assert np.isfinite(out.astype(np.float16)).all(), f"Non-finite float16 for {name} ({mode})"
+                if check_ceiling:
+                    assert float(np.max(np.abs(out))) <= 0.99 + 1e-5, f"Ceiling exceeded for {name} ({mode})"
 
-        # Gain convergence across 25x input disparity.
-        out_q = norm(sig_quiet)
-        out_l = norm(sig_loud)
-        rms_q = float(np.sqrt(np.mean(out_q**2)))
-        rms_l = float(np.sqrt(np.mean(out_l**2)))
-        assert 0.02 < rms_q < 0.12, f"Unexpected RMS {rms_q} for {name}"
-        assert abs(rms_q - rms_l) / max(rms_q, rms_l) < 0.15, f"Divergent RMS for {name}: {rms_q} vs {rms_l}"
+            # Pure digital silence stays strictly zero.
+            assert float(np.max(np.abs(norm(silence)))) == 0.0
+
+            # Gain convergence across 25x input disparity.
+            out_q = norm(sig_quiet)
+            out_l = norm(sig_loud)
+            rms_q = float(np.sqrt(np.mean(out_q**2)))
+            rms_l = float(np.sqrt(np.mean(out_l**2)))
+            assert 0.02 < rms_q < 0.12, f"Unexpected RMS {rms_q} for {name} ({mode})"
+            assert abs(rms_q - rms_l) / max(rms_q, rms_l) < 0.15, (
+                f"Divergent RMS for {name} ({mode}): {rms_q} vs {rms_l}"
+            )
 
 
 def test_slow_envelope_agc_flattens_slow_drift_and_keeps_crackle_impulses() -> None:

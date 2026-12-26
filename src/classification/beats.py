@@ -170,14 +170,18 @@ class BeatsEncoder(nn.Module):
         frames = 1 + (lengths.to(fbank.device) - _KALDI_FRAME_LEN) // _KALDI_FRAME_SHIFT
         return fbank, frames.clamp(1, fbank.shape[1])
 
-    def forward(
-        self, audio: torch.Tensor, lengths: torch.Tensor
+    def augment_fbank(self, fbank: torch.Tensor) -> torch.Tensor:
+        """Apply SpecAugment (frequency & time masking) during training."""
+        if not self.training:
+            return fbank
+        spec = fbank.transpose(1, 2)[:, None]  # (batch, 1, mels, frames)
+        spec = self.time_masking(self.freq_masking(spec))
+        return cast(torch.Tensor, spec[:, 0].transpose(1, 2))
+
+    def encode_fbank(
+        self, fbank: torch.Tensor, frames: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        fbank, frames = self.filterbank(audio, lengths)
-        if self.training:
-            spec = fbank.transpose(1, 2)[:, None]  # (batch, 1, mels, frames)
-            spec = self.time_masking(self.freq_masking(spec))
-            fbank = spec[:, 0].transpose(1, 2)
+        """Encode a normalised filterbank ``(batch, frames, 128)`` with the BEATs transformer."""
         beats = self.beats
         patches = beats.patch_embedding(fbank[:, None])  # (batch, 512, steps, 8)
         steps, bands = patches.shape[2], patches.shape[3]
@@ -194,6 +198,32 @@ class BeatsEncoder(nn.Module):
         x, _ = beats.encoder(tokens, padding_mask=padding if padding.any() else None)
         x = x.reshape(x.shape[0], steps, bands, self.dim).mean(dim=2)
         return x, valid
+
+    def forward(
+        self, audio: torch.Tensor, lengths: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        fbank, frames = self.filterbank(audio, lengths)
+        return self.encode_fbank(self.augment_fbank(fbank), frames)
+
+
+class _BeatsCore(nn.Module):
+    """Compiled patch-embedding + transformer + head wrapper.
+
+    Keeps eager ``Resample`` (Dynamo ``Tensor.item()`` graph break), the ``rfft``-based
+    Kaldi filterbank (unsupported complex ops in Inductor), and SpecAugment outside
+    ``torch.compile`` so dynamic-shape compilation avoids Inductor's
+    ``tiling_utils.get_pw_red_splits`` assertion while still fusing the transformer and head.
+    """
+
+    def __init__(self, encoder: BeatsEncoder, head: PoolingHead) -> None:
+        super().__init__()
+        self.encoder = encoder
+        self.head = head
+
+    def forward(self, fbank: torch.Tensor, frames: torch.Tensor) -> torch.Tensor:
+        features, mask = self.encoder.encode_fbank(fbank, frames)
+        logits: torch.Tensor = self.head(features, mask)
+        return logits
 
 
 class BeatsClassifier(nn.Module):
@@ -260,7 +290,17 @@ def train_finetune(
     seed_everything(cfg.seed)
     device = configure_torch_gpu(cfg.device)
     model = BeatsClassifier(beats, config).to(device)
-    step_model = maybe_compile(model, enabled=cfg.compile, dynamic=True)
+    compiled_core = maybe_compile(
+        _BeatsCore(model.encoder, model.head), enabled=cfg.compile, dynamic=True
+    )
+
+    def step_model(audio: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+        with torch.autocast(device_type=audio.device.type, enabled=False):
+            audio16 = model.resampler(audio.float())
+        fbank, frames = model.encoder.filterbank(
+            audio16, lengths.to(audio.device) * (ENCODER_SAMPLE_RATE // SAMPLE_RATE)
+        )
+        return cast(torch.Tensor, compiled_core(model.encoder.augment_fbank(fbank), frames))
 
     crop = round(config.chunk_seconds * SAMPLE_RATE)
     train_store: VRAMSequenceStore | None

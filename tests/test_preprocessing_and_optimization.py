@@ -13,10 +13,10 @@ import torch
 import torchaudio
 import torchaudio.compliance.kaldi as ta_kaldi
 
-from src.audio import AudioPreprocessor, default_preprocessor
+from src.audio import AudioPreprocessor, default_preprocessor, denoising_preprocessor
 from src.classification.atst_model.frame_ast import Attention as AtstAttention
 from src.classification.atst_model.frame_ast import get_attention_mask
-from src.classification.beats import BeatsEncoder
+from src.classification.beats import BeatsClassifier, BeatsEncoder, _BeatsCore
 from src.classification.beats_model import BEATs, BEATsConfig
 from src.classification.evaluation import (
     PairedBootstrap,
@@ -66,7 +66,7 @@ def _make_sine_wav(path: Path, freq_hz: float, amplitude: float, sr: int = 4000,
 
 def test_audio_preprocessor_metadata_dtype_short_clip_and_filtering() -> None:
     pre = default_preprocessor()
-    assert pre.cache_tag == "pre_hp80_b100-400_rms0p025_f50_sk0p5"
+    assert pre.cache_tag == "pre_hp80_b100-400_rms0p025_f50_nolim"
     assert pre.config_dict() == {
         "sr": 4000,
         "f_hp": 80.0,
@@ -74,28 +74,62 @@ def test_audio_preprocessor_metadata_dtype_short_clip_and_filtering() -> None:
         "f_high": 400.0,
         "target_rms": 0.025,
         "frame_ms": 50.0,
-        "soft_knee": 0.5,
-        "ceiling": 0.99,
+        "limiter": "none",
+        "soft_knee": None,
+        "ceiling": None,
+        "lookahead_ms": None,
         "max_gain": 1e4,
     }
 
-    # Legacy hard-clip configuration keeps the historical cache_tag unchanged.
-    legacy = AudioPreprocessor(target_rms=0.1, soft_knee=None)
-    assert legacy.cache_tag == "pre_hp80_b100-400_rms0p1_f50"
+    den_pre = denoising_preprocessor()
+    assert den_pre.cache_tag == "pre_hp80_b100-400_rms0p025_f50_env20"
+    assert den_pre.config_dict() == {
+        "sr": 4000,
+        "f_hp": 80.0,
+        "f_low": 100.0,
+        "f_high": 400.0,
+        "target_rms": 0.025,
+        "frame_ms": 50.0,
+        "limiter": "envelope",
+        "soft_knee": None,
+        "ceiling": 0.99,
+        "lookahead_ms": 20.0,
+        "max_gain": 1e4,
+    }
+
+    # Legacy hard-clip and tanh soft-knee configurations keep their historical cache_tags unchanged.
+    legacy_clip = AudioPreprocessor(target_rms=0.1, limiter="clip")
+    assert legacy_clip.cache_tag == "pre_hp80_b100-400_rms0p1_f50"
+    legacy_tanh = AudioPreprocessor(target_rms=0.025, soft_knee=0.5)
+    assert legacy_tanh.limiter == "tanh"
+    assert legacy_tanh.cache_tag == "pre_hp80_b100-400_rms0p025_f50_sk0p5"
+
+    # Contradictory or invalid limiter arguments fail fast.
+    with pytest.raises(ValueError, match="soft_knee"):
+        AudioPreprocessor(limiter="none", soft_knee=0.5)
+    with pytest.raises(ValueError, match="soft_knee"):
+        AudioPreprocessor(limiter="envelope", soft_knee=0.5)
+    with pytest.raises(ValueError, match="lookahead_ms"):
+        AudioPreprocessor(limiter="envelope", lookahead_ms=0.0)
+    with pytest.raises(ValueError, match="limiter"):
+        AudioPreprocessor(limiter="unknown")  # type: ignore[arg-type]
 
     # Ultra-short signal (< sosfiltfilt padlen) must not raise and returns float32.
     short = np.linspace(-0.2, 0.4, 12, dtype=np.float32)
-    out_short = pre(short)
-    assert out_short.dtype == np.float32
-    assert out_short.shape == short.shape
-    assert np.isfinite(out_short).all()
+    for norm in (pre, den_pre):
+        out_short = norm(short)
+        assert out_short.dtype == np.float32
+        assert out_short.shape == short.shape
+        assert np.isfinite(out_short).all()
 
     # Empty signal stays empty; pure digital silence stays finite and zero.
     assert pre(np.array([], dtype=np.float32)).size == 0
+    assert den_pre(np.array([], dtype=np.float32)).size == 0
     silence = np.zeros(8000, dtype=np.float32)
-    out_silence = pre(silence)
-    assert np.isfinite(out_silence).all()
-    assert float(np.max(np.abs(out_silence))) == 0.0
+    for norm in (pre, den_pre):
+        out_silence = norm(silence)
+        assert np.isfinite(out_silence).all()
+        assert float(np.max(np.abs(out_silence))) == 0.0
 
     # Mix 25 Hz rumble + 220 Hz vesicular signal at two very different gains -> converged RMS & <80 Hz suppressed.
     sr = 4000
@@ -112,10 +146,11 @@ def test_audio_preprocessor_metadata_dtype_short_clip_and_filtering() -> None:
 
 
 def test_audio_preprocessor_soft_limiter_linearity_monotonicity_and_bounds() -> None:
-    pre = default_preprocessor()
+    pre = AudioPreprocessor(limiter="tanh", soft_knee=0.5, ceiling=0.99)
     # Strictly linear below soft_knee (0.5), C1-smooth and monotonic above, bounded by ceiling (0.99).
     x = np.array([-50.0, -2.5, -1.2, -0.5, -0.1, 0.0, 0.1, 0.5, 0.7, 1.2, 2.5, 50.0], dtype=np.float32)
     y = pre._limit(x)
+    assert pre.ceiling is not None
     assert np.all(np.abs(y) <= pre.ceiling + 1e-6)
     # Strictly identity for |x| <= soft_knee.
     linear_mask = np.abs(x) <= 0.5
@@ -139,6 +174,56 @@ def test_audio_preprocessor_soft_limiter_linearity_monotonicity_and_bounds() -> 
     out_large = pre(sig_large)
     assert float(np.max(np.abs(out_large))) > float(np.max(np.abs(out_small)))
     assert float(np.max(np.abs(out_large))) <= pre.ceiling + 1e-6
+
+
+def test_audio_preprocessor_none_and_envelope_limiter_spectral_purity() -> None:
+    sr = 4000
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    # Pure 200 Hz vesicular-band burst peaking at 3.0 (well above soft_knee=0.5 and ceiling=0.99).
+    burst = (0.05 + 3.0 * np.exp(-(((t - 1.0) / 0.08) ** 2))) * np.sin(2 * np.pi * 200 * t)
+
+    pre_none = default_preprocessor()
+    pre_env = denoising_preprocessor()
+    pre_tanh = AudioPreprocessor(limiter="tanh", soft_knee=0.5, ceiling=0.99)
+
+    y_none = pre_none._limit(burst)
+    y_env = pre_env._limit(burst)
+    y_tanh = pre_tanh._limit(burst)
+
+    # limiter="none" is strictly identity (0% harmonic distortion) and fits cleanly in float16.
+    assert np.array_equal(y_none, burst)
+    assert float(np.max(np.abs(y_none))) > 2.5
+    assert np.isfinite(y_none.astype(np.float16)).all()
+
+    # limiter="envelope" strictly respects ceiling everywhere, including edge spikes and short clips.
+    assert pre_env.ceiling is not None
+    assert float(np.max(np.abs(y_env))) <= pre_env.ceiling + 1e-6
+    assert np.allclose(y_env, -pre_env._limit(-burst), atol=1e-12)
+    assert np.isfinite(y_env.astype(np.float16)).all()
+
+    edge_spikes = np.zeros(12, dtype=np.float64)
+    edge_spikes[0] = 50.0
+    edge_spikes[-1] = -25.0
+    edge_limited = pre_env._limit(edge_spikes)
+    assert edge_limited.shape == edge_spikes.shape
+    assert float(np.max(np.abs(edge_limited))) <= pre_env.ceiling + 1e-6
+
+    # Signals already within [-ceiling, ceiling] are returned strictly unchanged.
+    quiet = 0.5 * np.sin(2 * np.pi * 200 * t)
+    assert np.array_equal(pre_env._limit(quiet), quiet)
+
+    # Spectral purity: envelope limiter must suppress spurious >400 Hz harmonics by >=60 dB vs tanh.
+    freqs = np.fft.rfftfreq(len(burst), d=1.0 / sr)
+
+    def _hf_ratio_db(sig: np.ndarray) -> float:
+        power = np.abs(np.fft.rfft(sig)) ** 2
+        return float(10.0 * np.log10((power[freqs >= 400.0].sum() + 1e-20) / (power[freqs >= 80.0].sum() + 1e-20)))
+
+    hf_none_db = _hf_ratio_db(y_none)
+    hf_env_db = _hf_ratio_db(y_env)
+    hf_tanh_db = _hf_ratio_db(y_tanh)
+    assert hf_none_db < -150.0
+    assert hf_env_db < hf_tanh_db - 60.0
 
 
 def test_extract_audio_features_includes_short_window_transient_features() -> None:
@@ -250,6 +335,66 @@ def test_beats_vectorised_filterbank_matches_kaldi_reference() -> None:
     assert fbank.shape == ref.shape
     assert torch.allclose(fbank, ref, atol=1e-4, rtol=1e-4)
     assert int(frames[0]) < int(frames[1])
+
+
+def test_beats_core_matches_classifier_and_compiles() -> None:
+    torch.manual_seed(0)
+    cfg = BEATsConfig(
+        {
+            "encoder_layers": 1,
+            "encoder_embed_dim": 64,
+            "encoder_ffn_embed_dim": 128,
+            "encoder_attention_heads": 4,
+            "input_patch_size": 16,
+            "embed_dim": 64,
+            "relative_position_embedding": True,
+            "num_buckets": 320,
+            "max_distance": 800,
+            "gru_rel_pos": True,
+            "deep_norm": True,
+            "layer_norm_first": False,
+        }
+    )
+    model = BeatsClassifier(BEATs(cfg), HeadConfig(hidden=32, dropout=0.0)).eval()
+    core = _BeatsCore(model.encoder, model.head)
+    audio = torch.randn(2, SAMPLE_RATE * 2)
+    lengths = torch.tensor([SAMPLE_RATE, SAMPLE_RATE * 2])
+
+    with torch.no_grad():
+        expected = model(audio, lengths)
+        audio16 = model.resampler(audio.float())
+        fbank, frames = model.encoder.filterbank(
+            audio16, lengths * (ENCODER_SAMPLE_RATE // SAMPLE_RATE)
+        )
+        actual = core(model.encoder.augment_fbank(fbank), frames)
+
+    assert torch.allclose(actual, expected, atol=1e-6)
+
+    if torch.cuda.is_available():
+        from src.runtime import maybe_compile
+
+        device = configure_torch_gpu("cuda")
+        model = model.to(device).train()
+        compiled_core = maybe_compile(
+            _BeatsCore(model.encoder, model.head), enabled=True, dynamic=True
+        )
+        for bsz, sec, lens in [
+            (2, 2, [SAMPLE_RATE * 2, SAMPLE_RATE * 2]),
+            (2, 2, [SAMPLE_RATE, SAMPLE_RATE * 2]),
+        ]:
+            a = torch.randn(bsz, SAMPLE_RATE * sec, device=device)
+            lens_t = torch.tensor(lens, dtype=torch.long, device=device)
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+                with torch.autocast(device_type="cuda", enabled=False):
+                    a16 = model.resampler(a.float())
+                fb, fr = model.encoder.filterbank(
+                    a16, lens_t * (ENCODER_SAMPLE_RATE // SAMPLE_RATE)
+                )
+                out = compiled_core(model.encoder.augment_fbank(fb), fr)
+            out.float().sum().backward()
+            model.zero_grad(set_to_none=True)
+            assert out.shape == (bsz, len(TARGETS))
+            assert torch.isfinite(out).all()
 
 
 def test_atst_sdpa_matches_manual_attention() -> None:
@@ -367,8 +512,11 @@ def test_vram_sequence_store_fallback_and_gpu_roundtrip(tmp_path: Path) -> None:
 
 def test_runtime_helpers_and_variant_key(tmp_path: Path) -> None:
     pre = default_preprocessor()
+    den_pre = denoising_preprocessor()
+    assert pre.cache_tag != den_pre.cache_tag
     assert variant_key(None, tmp_path, None) == "raw"
     assert variant_key(None, tmp_path, pre) == f"raw_{pre.cache_tag}"
+    assert variant_key(None, tmp_path, den_pre) == f"raw_{den_pre.cache_tag}"
 
     ckpt_dir = tmp_path / "cmgan"
     ckpt_dir.mkdir()
@@ -378,15 +526,16 @@ def test_runtime_helpers_and_variant_key(tmp_path: Path) -> None:
     key_pre = variant_key("cmgan", tmp_path, pre)
     assert key_pre == f"{key_raw}_{pre.cache_tag}"
 
-    # Denoiser trained on preprocessed audio: tag is part of the run name and is not doubled.
-    run = denoiser_run("wave-u-net", pre)
-    assert run == f"wave_u_net_{pre.cache_tag}"
+    # Denoiser trained on denoising_preprocessor(): tag is part of the run name and is not doubled.
+    run = denoiser_run("wave-u-net", den_pre)
+    assert run == f"wave_u_net_{den_pre.cache_tag}"
     assert denoiser_run("wave-u-net") == "wave_u_net"
     (tmp_path / run).mkdir()
     (tmp_path / run / "best.pt").write_bytes(b"12345")
-    key = variant_key(run, tmp_path, pre)
+    key = variant_key(run, tmp_path, den_pre)
     assert key.startswith(f"{run}_5_")
-    assert key.count(pre.cache_tag) == 1
+    assert key.count(den_pre.cache_tag) == 1
+    assert pre.cache_tag not in key
 
     assert auto_num_workers(4) >= 0
     configure_torch_gpu("cpu")

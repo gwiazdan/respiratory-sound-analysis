@@ -175,9 +175,11 @@ def variant_key(
     """Canonical cache / output folder name for an audio variant.
 
     * ``run=None`` without preprocessor -> ``"raw"`` (legacy compatibility),
-    * ``run=None`` with preprocessor -> ``f"raw_{preprocessor.cache_tag}"``,
+    * ``run=None`` with preprocessor -> ``f"raw_{preprocessor.cache_tag}"``
+      (e.g. :func:`src.audio.default_preprocessor` with ``_nolim``),
     * ``run="cmgan"`` -> ``f"cmgan_{size}_{mtime}"`` (+ ``f"_{preprocessor.cache_tag}"``, unless
-      ``run`` already ends with that tag, see :func:`denoiser_run`).
+      ``run`` already ends with that tag, see :func:`denoiser_run` — pass the denoiser's own
+      preprocessor such as :func:`src.audio.denoising_preprocessor` so the tag is not doubled).
     """
     if run is None:
         base = "raw"

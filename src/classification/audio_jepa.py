@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -51,6 +52,7 @@ from src.classification.training import (
     TrainConfig,
     TrainResult,
     fit,
+    resolve_sample_weights,
     seed_everything,
     weighted_bce,
 )
@@ -305,12 +307,15 @@ def train_finetune(
     *,
     freeze_blocks: int = 0,
     active_freq_patches: int = ACTIVE_FREQ_PATCHES,
+    train_domains: Sequence[str] | np.ndarray | None = None,
+    train_groups: Sequence[str] | np.ndarray | None = None,
 ) -> TrainResult:
     """Fine-tune Audio-JEPA-base and the head together on random ``chunk_seconds`` crops."""
     config = config or HeadConfig(time_mask=32)
     cfg = train_config or TrainConfig(epochs=25, batch_size=32, backbone_lr=8e-5, compile=True)
     seed_everything(cfg.seed)
     device = configure_torch_gpu(cfg.device)
+    sample_weights = resolve_sample_weights(train_labels, cfg, train_domains, train_groups)
     model = AudioJepaClassifier(
         jepa,
         config,
@@ -352,16 +357,15 @@ def train_finetune(
         val_source = val_files
 
     if train_store is not None:
-        loader: VRAMBatchLoader | torch.utils.data.DataLoader[tuple[torch.Tensor, torch.Tensor]] = (
-            VRAMBatchLoader(
-                train_store,
-                train_labels,
-                cfg.batch_size,
-                crop=crop,
-                shuffle=True,
-                seed=cfg.seed,
-                target_rms=config.target_rms,
-            )
+        loader: VRAMBatchLoader | torch.utils.data.DataLoader[object] = VRAMBatchLoader(
+            train_store,
+            train_labels,
+            cfg.batch_size,
+            crop=crop,
+            shuffle=True,
+            seed=cfg.seed,
+            target_rms=config.target_rms,
+            weights=sample_weights,
         )
     else:
         train_paths = cast(list[Path], train_files)
@@ -375,8 +379,12 @@ def train_finetune(
             train_labels,
             crop,
             transform=transform,
+            weights=sample_weights,
         )
-        loader = sequence_loader(dataset, cfg.batch_size, True, cfg.num_workers, cfg.seed)
+        loader = cast(
+            torch.utils.data.DataLoader[object],
+            sequence_loader(dataset, cfg.batch_size, True, cfg.num_workers, cfg.seed),
+        )
 
     encoder_params = [p for p in model.encoder.parameters() if p.requires_grad]
     head_params = [p for p in model.head.parameters() if p.requires_grad]
@@ -387,7 +395,7 @@ def train_finetune(
     history, best = fit(
         model,
         step_model,
-        loader,
+        loader,  # type: ignore[arg-type]
         optimizer,
         weighted_bce(train_labels, device),
         lambda: predict_audio(model, val_source, batch_size=cfg.val_batch_size),

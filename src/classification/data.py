@@ -36,7 +36,7 @@ def collect_recordings(
     val_fraction: float = 0.1,
     seed: int = 0,
 ) -> pd.DataFrame:
-    """One row per recording: ``wav_path``, ``group``, ``source``, ``part`` and the labels.
+    """One row per recording: ``wav_path``, ``group``, ``source``, ``equipment``, ``part`` and labels.
 
     ``part`` is ``train`` / ``val`` / ``test``; labels are nullable booleans (``<NA>`` = the
     dataset does not annotate that class, e.g. rhonchi in ICBHI).
@@ -46,7 +46,14 @@ def collect_recordings(
     _, val = split_by_group(recordings_from_table(train), val_fraction=val_fraction, seed=seed)
     val_paths = {str(rec.path) for rec in val}
     table.loc[table["wav_path"].isin(val_paths) & (table["part"] == "train"), "part"] = "val"
-    return table.drop(columns=["equipment"])
+    return table
+
+
+def domain_keys(recordings: pd.DataFrame) -> np.ndarray:
+    """Return ``source:equipment`` domain labels (e.g. ``hf:steth``, ``hf:trunc``, ``spr:``)."""
+    sources = recordings["source"].astype(str)
+    equipments = recordings["equipment"].fillna("").astype(str)
+    return np.asarray((sources + ":" + equipments).to_numpy(), dtype=object)
 
 
 def labels_array(recordings: pd.DataFrame) -> np.ndarray:

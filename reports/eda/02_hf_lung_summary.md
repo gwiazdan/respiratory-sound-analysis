@@ -2,10 +2,10 @@
 
 > **Własność SSOT (`ownership-matrix.md`):** Rozdział 2 (`ch:zbiory` → `tekst/zbiory/04_hflung.tex`, `sec:hflung`). Szczegóły potoku (`AudioPreprocessor`, podział, cechy) odsyłać do Rozdz. 3 (`\ref{sec:normalizacja}`, `\ref{sec:podzial}`, `\ref{sec:cechy}`).  
 > **Źródło analizy:** [`notebooks/02_eda_hf_lung.ipynb`](../../notebooks/02_eda_hf_lung.ipynb)  
-> **Eksport figur PDF:** `reports/figures/02_hf_lung/` (63 pliki wektorowe PDF, fonty Type 42)  
+> **Eksport figur PDF:** `reports/figures/02_hf_lung/` (63 pliki wektorowe PDF, czcionka `IBM Plex Sans`, Type 42, styl publikacyjny bez tytułów pod podpisy LaTeX)  
 > **Jednostka analizy:** Całe 15-sekundowe nagrania ($n = 9\,765$, pełne 100% korpusu) — **świadoma rezygnacja z segmentacji na cykle `I`/`E`**  
-> **Częstotliwość referencyjna cech:** $4\,000\text{ Hz}$ (natywna i jednolita dla całego zbioru)  
-> **Status i reprodukowalność:** Analiza eksploracyjna (brak wnioskowania przyczynowego; surowe dane *read-only*; `seed = 42`, Python `3.12.16`, `numpy==2.5.2`, `pandas==3.0.5`, `scipy==1.18.1`, `statsmodels==0.15.0`)
+> **Częstotliwość referencyjna cech:** $4\,000\text{ Hz}$ (natywna i jednolita dla całego zbioru; profile PSD po kanonicznym `default_preprocessor()` `_nolim`)  
+> **Status i reprodukowalność:** Analiza eksploracyjna (brak wnioskowania przyczynowego; surowe dane *read-only*; `seed = 42`, rewizja Git `5dd5f5a`, Python `3.12.16`, `numpy==2.5.2`, `pandas==3.0.5`, `scipy==1.18.1`, `statsmodels==0.15.0`)
 
 ---
 
@@ -65,8 +65,8 @@ Dla **klasyfikacji binarnej (`Normal` vs `Abnormal`)** w pełnym korpusie **`9 7
 ---
 
 ## Ograniczenia analizy
-- Brak jawnego `patient_id` (niemożliwe stuprocentowe wykluczenie ponownej hospitalizacji tego samego pacjenta między `train` i `test` w różnych dniach).
-- Skrajna klasteryzacja w `HF-Type-1` (`5 261` nagrań z `76` sesji, redukcja $N_{\text{eff}}$ o `96%–97%`) oraz brak etykiet w pakiecie `HF_Lung_V1_IP` (`4 192` plików).
+- Brak jawnego `patient_id` (niemożliwe stuprocentowe wykluczenie ponownej hospitalizacji tego samego pacjenta między `train` i `test` w różnych dniach; w potoku treningowym `src/denoising/training_data.py` wydzielanie `val` grupuje nagrania po dniu kalendarzowym `hf:day:YYYY-MM-DD`, eliminując przeciek 15-sekundowych okien i sąsiednich wizyt).
+- Skrajna klasteryzacja w `HF-Type-1` (`5 261` nagrań z `76` sesji, redukcja $N_{\text{eff}}$ o `96%–97%` — w klasyfikatorach neuronowych mitygowana opcjonalnym przycinaniem wag mega-sesji `group_weighting="cap"`) oraz brak etykiet w pakiecie `HF_Lung_V1_IP` (`4 192` plików).
 
 ## Rekomendowane figury PDF do pracy (`reports/figures/02_hf_lung/`)
 

@@ -178,9 +178,19 @@ class VRAMBatchLoader:
         shuffle: bool = True,
         seed: int = 0,
         target_rms: float | None = None,
+        weights: np.ndarray | None = None,
     ) -> None:
+        if len(store) != len(labels):
+            raise ValueError("store and labels must have the same length.")
+        if weights is not None and len(weights) != len(store):
+            raise ValueError("weights and store must have the same length.")
         self.store = store
         self.labels = torch.as_tensor(labels, dtype=torch.float32, device=store.device)
+        self.weights = (
+            torch.as_tensor(weights, dtype=torch.float32, device=store.device)
+            if weights is not None
+            else None
+        )
         self.batch_size = batch_size
         self.crop = crop
         self.shuffle = shuffle
@@ -190,7 +200,12 @@ class VRAMBatchLoader:
     def __len__(self) -> int:
         return math.ceil(len(self.store) / self.batch_size)
 
-    def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    def __iter__(
+        self,
+    ) -> Iterator[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ]:
         n = len(self.store)
         order = self.rng.permutation(n) if self.shuffle else np.arange(n, dtype=np.int64)
         for start in range(0, n, self.batch_size):
@@ -202,11 +217,16 @@ class VRAMBatchLoader:
                 target_rms=self.target_rms,
                 dtype=torch.float32,
             )
-            batch_labels = self.labels[
-                torch.as_tensor(idx, dtype=torch.long, device=self.store.device)
-            ]
-            yield data, lengths, batch_labels
+            idx_t = torch.as_tensor(idx, dtype=torch.long, device=self.store.device)
+            batch_labels = self.labels[idx_t]
+            if self.weights is not None:
+                yield data, lengths, batch_labels, self.weights[idx_t]
+            else:
+                yield data, lengths, batch_labels
 
 
 SequenceSource = Sequence[Path] | VRAMSequenceStore
-BatchIterable = Iterable[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+BatchIterable = Iterable[
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+]

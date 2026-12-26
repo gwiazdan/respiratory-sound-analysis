@@ -33,49 +33,69 @@ from src.classification.training import (
     TrainConfig,
     TrainResult,
     fit,
+    resolve_sample_weights,
     seed_everything,
     weighted_bce,
 )
 from src.classification.vram import VRAMBatchLoader, VRAMSequenceStore
 from src.runtime import configure_torch_gpu, make_adamw, maybe_compile, unwrap_compiled
 
-
 # --------------------------------------------------------------------------- #
 # Dataset
 # --------------------------------------------------------------------------- #
-class RecordingAudioDataset(TorchDataset[tuple[torch.Tensor, torch.Tensor]]):
-    """Cached 4 kHz recordings with multi-label targets; random crops when training."""
+_AudioItem = (
+    tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+)
+
+
+class RecordingAudioDataset(TorchDataset[_AudioItem]):
+    """Cached 4 kHz recordings with multi-label targets and optional sample weights."""
 
     def __init__(
-        self, files: Sequence[Path], labels: np.ndarray, crop_samples: int | None = None
+        self,
+        files: Sequence[Path],
+        labels: np.ndarray,
+        crop_samples: int | None = None,
+        weights: np.ndarray | None = None,
     ) -> None:
         if len(files) != len(labels):
             raise ValueError("files and labels must have the same length.")
+        if weights is not None and len(weights) != len(files):
+            raise ValueError("weights and files must have the same length.")
         self.files = list(files)
         self.labels = torch.as_tensor(labels, dtype=torch.float32)
+        self.weights = torch.as_tensor(weights, dtype=torch.float32) if weights is not None else None
         self.crop_samples = crop_samples
 
     def __len__(self) -> int:
         return len(self.files)
 
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, index: int) -> _AudioItem:
         audio = np.load(self.files[index], mmap_mode="r")
         if self.crop_samples is not None and audio.size > self.crop_samples:
             start = int(torch.randint(0, audio.size - self.crop_samples + 1, ()).item())
             audio = audio[start : start + self.crop_samples]
-        waveform = torch.from_numpy(np.asarray(audio, dtype=np.float32))
+        waveform = torch.from_numpy(np.array(audio, dtype=np.float32, copy=True))
+        if self.weights is not None:
+            return waveform, self.labels[index], self.weights[index]
         return waveform, self.labels[index]
 
 
 def collate_padded(
-    batch: list[tuple[torch.Tensor, torch.Tensor]],
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Zero-pad to the longest recording; returns audio, lengths and labels."""
-    lengths = torch.tensor([max(audio.numel(), 1) for audio, _ in batch])
+    batch: list[_AudioItem],
+) -> (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+):
+    """Zero-pad to the longest recording; returns audio, lengths, labels (and optional weights)."""
+    lengths = torch.tensor([max(item[0].numel(), 1) for item in batch])
     audio = torch.zeros(len(batch), int(lengths.max()))
-    for row, (waveform, _) in enumerate(batch):
-        audio[row, : waveform.numel()] = waveform
-    labels = torch.stack([label for _, label in batch])
+    for row, item in enumerate(batch):
+        audio[row, : item[0].numel()] = item[0]
+    labels = torch.stack([item[1] for item in batch])
+    if len(batch[0]) == 3:
+        weights = torch.stack([item[2] for item in batch])  # type: ignore[misc]
+        return audio, lengths, labels, weights
     return audio, lengths, labels
 
 
@@ -229,7 +249,7 @@ def _loader(
     shuffle: bool,
     workers: int,
     generator: torch.Generator | None = None,
-) -> DataLoader[tuple[torch.Tensor, torch.Tensor]]:
+) -> DataLoader[_AudioItem]:
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -292,12 +312,16 @@ def train_classifier(
     model_config: MelCNNConfig | None = None,
     train_config: TrainConfig | None = None,
     progress: bool = True,
+    *,
+    train_domains: Sequence[str] | np.ndarray | None = None,
+    train_groups: Sequence[str] | np.ndarray | None = None,
 ) -> TrainResult:
     """Train a mel-CNN / CRNN with the shared recipe (:func:`src.classification.training.fit`)."""
     model_config = model_config or MelCNNConfig()
     cfg = train_config or TrainConfig(compile=True)
     seed_everything(cfg.seed)
     device = configure_torch_gpu(cfg.device)
+    sample_weights = resolve_sample_weights(train_labels, cfg, train_domains, train_groups)
     model = MelCNN(model_config).to(device)
     model = model.to(memory_format=torch.channels_last)  # type: ignore[call-overload]
     raw_cnn = model.cnn
@@ -332,14 +356,23 @@ def train_classifier(
     else:
         val_source = val_files
 
-    loader: DataLoader[tuple[torch.Tensor, torch.Tensor]] | VRAMBatchLoader
+    loader: DataLoader[_AudioItem] | VRAMBatchLoader
     if train_store is not None:
         loader = VRAMBatchLoader(
-            train_store, train_labels, cfg.batch_size, crop=crop, shuffle=True, seed=cfg.seed
+            train_store,
+            train_labels,
+            cfg.batch_size,
+            crop=crop,
+            shuffle=True,
+            seed=cfg.seed,
+            weights=sample_weights,
         )
     else:
         train_set = RecordingAudioDataset(
-            cast(Sequence[Path], train_files), train_labels, crop_samples=crop
+            cast(Sequence[Path], train_files),
+            train_labels,
+            crop_samples=crop,
+            weights=sample_weights,
         )
         generator = torch.Generator().manual_seed(cfg.seed)
         loader = _loader(train_set, cfg.batch_size, True, cfg.num_workers, generator)

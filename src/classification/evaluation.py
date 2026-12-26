@@ -285,6 +285,34 @@ def per_source_table(
     return frame[list(columns)].unstack("model").reindex(columns=list(models), level=1)
 
 
+def per_domain_table(
+    models: Mapping[str, Mapping[str, Sequence[int]]],
+    ensemble: Mapping[tuple[str, str], Mapping[str, np.ndarray]],
+    y_val: np.ndarray,
+    y_test: np.ndarray,
+    test_domain: np.ndarray,
+    variant: str,
+    columns: Sequence[str] = ("AUC",),
+) -> pd.DataFrame:
+    """Ensemble metrics of one audio variant per ``source:equipment`` domain (e.g. ``hf:steth`` vs ``hf:trunc``)."""
+    table = {}
+    for m, by_variant in models.items():
+        if variant not in by_variant:
+            continue
+        for domain in np.unique(test_domain):
+            result = evaluate(
+                y_val,
+                ensemble[m, variant]["val"],
+                y_test,
+                ensemble[m, variant]["test"],
+                test_domain == domain,
+            )
+            for target in TARGETS:
+                table[target, domain, m] = result[target]
+    frame = pd.DataFrame(table).T.rename_axis(["klasa", "domena", "model"]) * 100
+    return frame[list(columns)].unstack("model").reindex(columns=list(models), level=1)
+
+
 # --------------------------------------------------------------------------- #
 # Paired bootstrap
 # --------------------------------------------------------------------------- #

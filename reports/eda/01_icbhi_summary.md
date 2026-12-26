@@ -2,10 +2,10 @@
 
 > **Własność SSOT (`ownership-matrix.md`):** Rozdział 2 (`ch:zbiory` → `tekst/zbiory/03_icbhi.tex`, `sec:icbhi`). Szczegóły potoku (`AudioPreprocessor`, podział, cechy) odsyłać do Rozdz. 3 (`\ref{sec:normalizacja}`, `\ref{sec:podzial}`, `\ref{sec:cechy}`).  
 > **Źródło analizy:** [`notebooks/01_eda_icbhi.ipynb`](../../notebooks/01_eda_icbhi.ipynb)  
-> **Eksport figur PDF:** `reports/figures/01_icbhi/` (53 pliki wektorowe PDF, fonty Type 42)  
+> **Eksport figur PDF:** `reports/figures/01_icbhi/` (53 pliki wektorowe PDF, czcionka `IBM Plex Sans`, Type 42, styl publikacyjny bez tytułów pod podpisy LaTeX)  
 > **Jednostka analizy:** Całe nagrania osłuchowe ($n = 920$, 126 pacjentów) — **świadoma rezygnacja z segmentacji na cykle oddechowe**  
-> **Częstotliwość referencyjna cech:** $4\,000\text{ Hz}$ (przepróbkowanie antyaliasingowe `resample_poly`)  
-> **Status i reprodukowalność:** Analiza eksploracyjna (brak wnioskowania przyczynowego; surowe dane *read-only*; `seed = 42`, Python `3.12.16`, `numpy==2.5.2`, `pandas==3.0.5`, `scipy==1.18.1`, `statsmodels==0.15.0`, `librosa`, `soundfile`)
+> **Częstotliwość referencyjna cech:** $4\,000\text{ Hz}$ (przepróbkowanie antyaliasingowe `resample_poly`; profile PSD po kanonicznym `default_preprocessor()` `_nolim`)  
+> **Status i reprodukowalność:** Analiza eksploracyjna (brak wnioskowania przyczynowego; surowe dane *read-only*; `seed = 42`, rewizja Git `5dd5f5a`, Python `3.12.16`, `numpy==2.5.2`, `pandas==3.0.5`, `scipy==1.18.1`, `statsmodels==0.15.0`, `librosa`, `soundfile`)
 
 ---
 

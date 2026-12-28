@@ -43,7 +43,7 @@ flowchart LR
     C2 --> D["Neural Denoisers (05–06)\nWave-U-Net · MANNER · CMGAN\n(clean subset via PANNs CNN14 + MUSAN)"]
     C1 --> E["Classifiers (07–14)\nClassical+Wavelets · mel-CNN · CRNN\nBEATs · ATST-Frame · OPERA-CT · Audio-JEPA"]
     D --> E
-    E --> F["Unified Evaluation & Fusion (13)\nAUROC · ICBHI Score · F1 · Paired Bootstrap"]
+    E --> F["Unified Evaluation & Fusion (14)\nAUROC · ICBHI Score · F1 · Paired Bootstrap"]
 ```
 
 ---

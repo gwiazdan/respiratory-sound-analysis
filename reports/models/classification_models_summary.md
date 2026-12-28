@@ -1,8 +1,8 @@
-# Zbiorczy raport · Modele klasyfikacji szmerów oddechowych (notatniki 07–13)
+# Zbiorczy raport · Modele klasyfikacji szmerów oddechowych (notatniki 07–14)
 
 > **Własność SSOT w pracy inżynierskiej (`ownership-matrix.md`):** Rozdział 4 (`ch:modele`, `tekst/modele/modele.tex`) — dobór i uzasadnienie architektur, formalne definicje metryk, protokół treningu/strojenia, zestawienie eksperymentów i ablacji (w tym wpływ odszumiania z `\ref{sec:odszumianie}`), analiza domenowa i porównanie z SOTA (`\ref{tab:sota_models_with_volumes}`).  
 > **Granice SSOT (czego NIE powtarzać w Rozdz. 4):** opisy surowych baz (`\ref{ch:zbiory}`), harmonizacja etykiet (`\ref{sec:ujednolicenie}`), strategia podziału danych (`\ref{sec:podzial}`), algorytm normalizacji pasmowej (`\ref{sec:normalizacja}`), EDA ujednoliconego korpusu (`\ref{sec:eda_jednolity}`), ekstrakcja 51 cech (`\ref{sec:cechy}`), architektury i trening odszumiaczy (`\ref{sec:odszumianie}`).  
-> **Źródła kodu i eksperymentów:** [`src/classification/`](../../src/classification/), [`src/wavelets.py`](../../src/wavelets.py), [`notebooks/07_classical_classification.ipynb`](../../notebooks/07_classical_classification.ipynb), [`notebooks/07b_normalization_wavelets_experiment.ipynb`](../../notebooks/07b_normalization_wavelets_experiment.ipynb) – [`notebooks/14_audio_jepa_classification.ipynb`](../../notebooks/14_audio_jepa_classification.ipynb).
+> **Źródła kodu i eksperymentów:** [`src/classification/`](../../src/classification/), [`src/wavelets.py`](../../src/wavelets.py), [`notebooks/07_classical_classification.ipynb`](../../notebooks/07_classical_classification.ipynb), [`notebooks/07b_normalization_wavelets_experiment.ipynb`](../../notebooks/07b_normalization_wavelets_experiment.ipynb) – [`notebooks/14_classification_summary.ipynb`](../../notebooks/14_classification_summary.ipynb).
 >
 > **Status przed fazą końcową (2026-12-26):** Poniższe tabele przedstawiają zweryfikowany benchmark historyczny na podziale `11 866 train / 1 363 val / 3 793 test` (sprzed naprawy anonimowych `patient_id` w `SPRSound`, rozdzielenia preprocesorów `_nolim` / `_env20` oraz wdrożenia ważenia domenowo-grupowego w `src/classification/training.py`). Po zakończeniu finalnych treningów na aktualnym podziale **`11 610 train / 1 311 val / 4 101 test`** oraz 3 klasach (`crackles`, `wheezes`, `rhonchi`) niniejszy raport zostanie zaktualizowany wynikami fazy końcowej.
 
@@ -10,7 +10,7 @@
 
 ## 1. Wspólny protokół ewaluacyjny (`src/classification/evaluation.py`)
 
-Wszystkie klasyfikatory w notatnikach `07–13` oceniono na **identycznym podziale nagrań**, tych samych etykietach i za pomocą jednej biblioteki ewaluacyjnej:
+Wszystkie klasyfikatory w notatnikach `07–14` oceniono na **identycznym podziale nagrań**, tych samych etykietach i za pomocą jednej biblioteki ewaluacyjnej:
 
 - **Zadanie:** wieloetykietowa klasyfikacja na poziomie całego nagrania — wykrywanie obecności **trzeszczeń (`crackles`)**, **świstów ze świstem krtaniowym (`wheezes`)** oraz (w zaktualizowanym potoku `07 / 07b / 14`) **furczeń (`rhonchi`**, ze strukturalnym brakiem `NA` w `ICBHI` maskowanym w funkcji straty i ewaluacji). Historyczny przebieg sieci `08–12` oceniano dla dwóch klas (`crackles`, `wheezes`).
 - **Podział zbioru (`n = 17 022` nagrań, rozłączny względem pacjentów / sesji wg `\ref{sec:podzial}`):**
@@ -41,13 +41,13 @@ Wszystkie klasyfikatory w notatnikach `07–13` oceniono na **identycznym podzia
 | **10** | **BEATs** (transformer AudioSet-2M, SSL) | **90,3 M** | `4→16 kHz`, `normalise_rms(0,05)`, 128-pasm. Kaldi fbank, fragmenty `10 s`, łaty `16×16` | **`160 ms`** (`768-d`) | zamrożony: `attention` i `class_specific` (Top-K 10% dla crackles); douczany: `attention` (`val` `90,12` vs `89,92`) | zamrożony: MLP `768→256`, `30` epok, `lr=1e-3`; douczany: `15` epok, batch `16`, enkoder `lr=5e-5`, głowica `1e-3`, `SpecAugment`, 3 ziarna |
 | **11** | **ATST-Frame** (transformer AudioSet, ramkowy SSL) | **85,4 M** | `4→16 kHz`, `normalise_rms(0,05)`, 64-pasm. log-Mel (`60–7800 Hz`, `top_db=80`), fragmenty `10 s` | **`40 ms`** (`768-d`, średnia z **12 bloków** wybrana na `val`: `89,74` vs `88,71` dla 1 bloku) | zamrożony: `attention` i `class_specific` (Top-K 10%) | jak zamrożony `BEATs` (`30` epok, wycinki `15 s` = `375` wektorów) |
 | **12** | **OPERA-CT** (HTS-AT, kontrastowy na `~400 h` audio oddechowego) | **27,5 M** | `4→16 kHz`, `normalise_rms(0,05)`, 64-pasm. log-Mel (`50–8000 Hz`, `top_db=80`, `[0,1]`), fragmenty `8 s` | **`250 ms`** (`768-d`, 32 kroki/8 s) | zamrożony: `attention` i `class_specific` + kontrolna sonda liniowa | jak zamrożony `BEATs` (`30` epok, `60` wektorów / `15 s`) |
-| **11–13** | **Późna fuzja logitów** | suma składników | ważona średnia logitów składników (siatka `0,05` na sympleksie dobrana na `val`) | — | osobne wagi per klasa | `mel-CNN + BEATs`: crackles `0,40 / 0,60`, wheezes `0,35 / 0,65`; 3 modele (`+ATST`): crackles `0,15 / 0,45 / 0,40`, wheezes `0,25 / 0,55 / 0,20` |
+| **11, 12, 14** | **Późna fuzja logitów** | suma składników | ważona średnia logitów składników (siatka `0,05` na sympleksie dobrana na `val`) | — | osobne wagi per klasa | `mel-CNN + BEATs`: crackles `0,40 / 0,60`, wheezes `0,35 / 0,65`; 3 modele (`+ATST`): crackles `0,15 / 0,45 / 0,40`, wheezes `0,25 / 0,55 / 0,20` |
 
 ---
 
 ## 3. Zbiorcze wyniki na zbiorze testowym (nagrania oryginalne, $n = 3\,793$)
 
-### 3.1. Zestawienie główne wszystkich modeli (`13_classification_summary` + pozostałe klasyczne z `07`)
+### 3.1. Zestawienie główne wszystkich modeli (`14_classification_summary` + pozostałe klasyczne z `07`)
 
 | Model | Rodzina | Ziarna | Crackles AUC śr. ± SD | **Crackles zesp. AUC** | Crackles Se / Sp | Crackles ICBHI / F1 | Wheezes AUC śr. ± SD | **Wheezes zesp. AUC** | Wheezes Se / Sp | Wheezes ICBHI / F1 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |

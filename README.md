@@ -66,8 +66,8 @@ respiratory-sound-analysis/
 │   ├── 10_beats_classification.ipynb   # BEATs (AudioSet-2M SSL) frozen & fine-tuned
 │   ├── 11_atst_frame_classification.ipynb  # ATST-Frame (40 ms frame-level AudioSet SSL)
 │   ├── 12_opera_ct_classification.ipynb    # OPERA-CT (respiratory contrastive HTS-AT)
-│   ├── 13_classification_summary.ipynb     # Cross-model leaderboard, paired bootstrap, logit fusion
-│   └── 14_audio_jepa_classification.ipynb  # Audio-JEPA (masked latent prediction ViT)
+│   ├── 13_audio_jepa_classification.ipynb  # Audio-JEPA (masked latent prediction ViT)
+│   └── 14_classification_summary.ipynb     # Cross-model leaderboard, paired bootstrap, logit fusion
 ├── reports/
 │   ├── eda/                            # Factual Polish EDA summaries (00–04)
 │   ├── preprocessing/                  # Preprocessor technical report & preprocessing/denoising summary

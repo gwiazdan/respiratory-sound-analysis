@@ -7,17 +7,20 @@ classification (``src.classification``) pipelines:
 * fused CUDA ``Adam`` / ``AdamW`` optimisers,
 * safe ``torch.compile`` wrapping and unwrapping so saved ``state_dict`` keys stay clean,
 * RAM-aware ``auto_num_workers`` so low-RAM hosts (e.g. WSL2) never thrash swap,
-* unified ``variant_key`` incorporating :class:`src.audio.AudioPreprocessor` tags.
+* unified ``variant_key`` incorporating :class:`src.audio.AudioPreprocessor` tags and a content
+  digest of each denoiser checkpoint.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import logging
 import os
 import shutil
 import warnings
 from collections.abc import Iterable
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -25,6 +28,8 @@ import torch
 from torch import nn
 
 from src.audio import AudioNormalizer
+
+log = logging.getLogger(__name__)
 
 
 def configure_torch_gpu(
@@ -207,19 +212,76 @@ def variant_key(
     * ``run=None`` without preprocessor -> ``"raw"`` (legacy compatibility),
     * ``run=None`` with preprocessor -> ``f"raw_{preprocessor.cache_tag}"``
       (e.g. :func:`src.audio.default_preprocessor` with ``_nolim``),
-    * ``run="cmgan"`` -> ``f"cmgan_{size}_{mtime}"`` (+ ``f"_{preprocessor.cache_tag}"``, unless
-      ``run`` already ends with that tag, see :func:`denoiser_run` — pass the denoiser's own
-      preprocessor such as :func:`src.audio.denoising_preprocessor` so the tag is not doubled).
+    * ``run="cmgan"`` -> ``f"cmgan_{digest}"`` where ``digest`` is the start of the SHA-256 of
+      ``best.pt`` (+ ``f"_{preprocessor.cache_tag}"``, unless ``run`` already ends with that tag,
+      see :func:`denoiser_run` — pass the denoiser's own preprocessor such as
+      :func:`src.audio.denoising_preprocessor` so the tag is not doubled).
+
+    The digest depends only on the file's content, so the same denoiser copied to another
+    machine gives the same key.
     """
-    if run is None:
-        base = "raw"
-    else:
-        stat = (models_dir / run / "best.pt").stat()
-        base = f"{run}_{stat.st_size}_{stat.st_mtime_ns // 10**9}"
+    base = "raw" if run is None else f"{run}_{file_digest(models_dir / run / 'best.pt')}"
+    return _with_tag(base, run, preprocessor)
+
+
+def legacy_variant_key(
+    run: str, models_dir: Path, preprocessor: AudioNormalizer | None = None
+) -> str:
+    """The key :func:`variant_key` gave before digests: size and modification time of ``best.pt``.
+
+    The modification time changes when a file is copied, so the same denoiser had different
+    keys on different machines; see :func:`migrate_variant_folders`.
+    """
+    stat = (models_dir / run / "best.pt").stat()
+    return _with_tag(f"{run}_{stat.st_size}_{stat.st_mtime_ns // 10**9}", run, preprocessor)
+
+
+def _with_tag(base: str, run: str | None, preprocessor: AudioNormalizer | None) -> str:
     if preprocessor is None or (run is not None and run.endswith(f"_{preprocessor.cache_tag}")):
         # A denoiser run trained on preprocessed audio already carries the tag in its name.
         return base
     return f"{base}_{preprocessor.cache_tag}"
+
+
+def file_digest(path: Path, length: int = 12) -> str:
+    """First ``length`` hex characters of the SHA-256 of ``path`` (cached per size and mtime)."""
+    stat = path.stat()
+    return _sha256(str(path.resolve()), stat.st_size, stat.st_mtime_ns)[:length]
+
+
+@lru_cache(maxsize=64)
+def _sha256(path: str, size: int, mtime_ns: int) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for block in iter(lambda: file.read(1 << 22), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def migrate_variant_folders(old_key: str, new_key: str, roots: Iterable[Path]) -> list[Path]:
+    """Rename folders named ``old_key`` or ``old_key_*`` (up to two levels below each root).
+
+    Used once per denoiser to move results and caches from the size/mtime key to the digest
+    key. A folder is not renamed when the target already exists. Returns the new paths.
+    """
+    if old_key == new_key:
+        return []
+    renamed: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pattern in (f"*/{old_key}*", f"*/*/{old_key}*"):
+            for path in sorted(root.glob(pattern)):
+                rest = path.name[len(old_key) :]
+                if not path.is_dir() or (rest and not rest.startswith("_")):
+                    continue
+                target = path.with_name(new_key + rest)
+                if target.exists():
+                    log.warning("Not renaming %s: %s already exists", path, target.name)
+                    continue
+                path.rename(target)
+                renamed.append(target)
+    return renamed
 
 
 def denoiser_run(model: str, preprocessor: AudioNormalizer | None = None) -> str:

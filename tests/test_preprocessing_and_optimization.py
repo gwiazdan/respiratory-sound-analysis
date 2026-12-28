@@ -525,7 +525,8 @@ def test_runtime_helpers_and_variant_key(tmp_path: Path) -> None:
     (tmp_path / run).mkdir()
     (tmp_path / run / "best.pt").write_bytes(b"12345")
     key = variant_key(run, tmp_path, den_pre)
-    assert key.startswith(f"{run}_5_")
+    # Content digest of best.pt: sha256(b"12345") starts with 5994471abb01.
+    assert key == f"{run}_5994471abb01"
     assert key.count(den_pre.cache_tag) == 1
     assert pre.cache_tag not in key
 

@@ -2,6 +2,10 @@
 
 Every model is trained with several seeds; a *run* is the probabilities of one seed on the
 validation and test recordings (``predictions.npz``), stored next to its training history.
+``predictions.npz`` also stores the ``rel_path`` of every row (``val_ids`` / ``test_ids``), and
+loading reorders the rows to the current split, so runs can be copied between machines. Files
+saved before that (no ids) are taken to be in this machine's old file-system order and are
+rewritten with ids the first time they are loaded.
 Runs are kept in a dict keyed by ``(model, audio variant, seed)``; the *ensemble* of a model
 and variant is the mean probability over its seeds.
 
@@ -28,7 +32,7 @@ import seaborn as sns
 import torch
 from sklearn.metrics import roc_auc_score, roc_curve
 
-from src.classification.data import TARGETS
+from src.classification.data import TARGETS, active_split, auc_per_class
 from src.classification.training import EPOCH_SELECTION
 from src.runtime import unwrap_compiled
 
@@ -91,11 +95,146 @@ def save_run(
     if best_epochs:
         meta |= {"best_epochs": best_epochs, "epoch_selection": EPOCH_SELECTION}
     (directory / "config.json").write_text(json.dumps(meta, indent=2, default=str))
-    np.savez(directory / "predictions.npz", val=val, test=test)
+    save_predictions(directory, val=val, test=test)
+
+
+def save_predictions(directory: Path, **parts: np.ndarray) -> None:
+    """``predictions.npz`` with the probabilities of every part and the ids of its rows.
+
+    Ids (``<part>_ids``, ``rel_path`` of each recording) come from the split of the last
+    :func:`src.classification.data.collect_recordings` call.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    split = active_split()
+    ids: dict[str, np.ndarray] = {}
+    if split is not None:
+        for part, values in parts.items():
+            if part in split.current and len(split.current[part]) == len(values):
+                ids[f"{part}_ids"] = split.current[part]
+    arrays: dict[str, Any] = {**parts, **ids}
+    np.savez(directory / "predictions.npz", **arrays)
+
+
+class UnknownRowOrderError(ValueError):
+    """An old ``predictions.npz`` (no ids) whose row order cannot be established."""
+
+
+ORDER_TOLERANCE = 0.05  # pp of validation AUC between predictions and history.csv
+
+
+def load_predictions(directory: Path) -> dict[str, np.ndarray]:
+    """Probabilities of ``directory/predictions.npz`` with rows in the current split's order.
+
+    Rows are matched by their stored ids. A file without ids (saved before ids were added)
+    is in one of the old orders of :class:`src.classification.data.SplitIds`; the one whose
+    validation AUC at the best epochs matches ``history.csv`` is used, and the file is
+    rewritten with ids so it can be copied to another machine. Without a history only an
+    unambiguous old order is accepted; otherwise :class:`UnknownRowOrderError` is raised.
+    """
+    path = directory / "predictions.npz"
+    with np.load(path) as stored:
+        arrays = {key: stored[key] for key in stored.files}
+    split = active_split()
+    if split is None:
+        return {part: arrays[part] for part in PARTS if part in arrays}
+    if all(f"{part}_ids" in arrays for part in PARTS if part in arrays):
+        return {
+            part: _reorder(arrays[part], arrays[f"{part}_ids"], split.current[part], path, part)
+            for part in PARTS
+            if part in arrays
+        }
+    candidates: dict[str, dict[str, np.ndarray]] = {}
+    for name, orders in split.legacy.items():
+        if any(len(orders[part]) != len(arrays[part]) for part in PARTS if part in arrays):
+            continue
+        aligned = {
+            part: _reorder(arrays[part], orders[part], split.current[part], path, part)
+            for part in PARTS
+            if part in arrays
+        }
+        if not any(_same(aligned, other) for other in candidates.values()):
+            candidates[name] = aligned
+    expected = _history_val_auc(directory)
+    if expected is not None:
+        errors = {
+            name: float(
+                np.nanmax(np.abs(100 * auc_per_class(split.labels["val"], a["val"]) - expected))
+            )
+            for name, a in candidates.items()
+        }
+        matching = [name for name, error in errors.items() if error <= ORDER_TOLERANCE]
+        if not matching:
+            raise UnknownRowOrderError(
+                f"{path}: no known row order matches history.csv (max |ΔAUC| per order: "
+                f"{ {k: round(v, 2) for k, v in errors.items()} } pp) - the file comes from "
+                "another machine; convert it there (load it once) and copy it again"
+            )
+        chosen = candidates[min(matching, key=errors.__getitem__)]
+    elif len(candidates) == 1:
+        chosen = next(iter(candidates.values()))
+    else:
+        raise UnknownRowOrderError(
+            f"{path}: old file without ids or history, row order is ambiguous"
+        )
+    save_predictions(directory, **chosen)
+    return chosen
+
+
+def _reorder(
+    values: np.ndarray, ids: np.ndarray, target: np.ndarray, path: Path, part: str
+) -> np.ndarray:
+    if len(ids) != len(values):
+        raise ValueError(f"{path}: {part} has {len(values)} rows but {len(ids)} ids")
+    index = pd.Index(ids).get_indexer(target)
+    if (index < 0).any():
+        missing = int((index < 0).sum())
+        raise ValueError(f"{path}: {missing} {part} recordings of the current split are missing")
+    return np.asarray(values[index])
+
+
+def _same(a: Mapping[str, np.ndarray], b: Mapping[str, np.ndarray]) -> bool:
+    return all(np.array_equal(a[k], b[k], equal_nan=True) for k in a)
+
+
+def _history_val_auc(directory: Path) -> np.ndarray | None:
+    """Validation AUC [%] of each class at its best epoch, from ``history.csv``, if known."""
+    history, config = directory / "history.csv", directory / "config.json"
+    if not (history.exists() and config.exists()):
+        return None
+    best_epochs = json.loads(config.read_text()).get("best_epochs")
+    frame = pd.read_csv(history)
+    columns = [f"val_auc_{t}" for t in TARGETS]
+    if not best_epochs or "epoch" not in frame or not set(columns) <= set(frame.columns):
+        return None
+    rows = [frame.loc[frame["epoch"] == epoch] for epoch in best_epochs]
+    if any(row.empty for row in rows):
+        return None
+    return np.array([100 * float(row[c].iloc[0]) for row, c in zip(rows, columns, strict=True)])
+
+
+def predictions_match_split(directory: Path) -> bool:
+    """Whether the rows can be matched to the current split (old files are converted here).
+
+    ``False`` for files with ids of other recordings and for old files whose order cannot be
+    established without a history (e.g. classical models - they are simply retrained).
+    """
+    split = active_split()
+    if split is None:
+        return True
+    try:
+        load_predictions(directory)
+    except UnknownRowOrderError as error:
+        if _history_val_auc(directory) is not None:
+            raise
+        print(f"Pomijam {directory}: {error}")
+        return False
+    except ValueError:
+        return False
+    return True
 
 
 def load_run(directory: Path) -> Run:
-    stored = np.load(directory / "predictions.npz")
+    stored = load_predictions(directory)
     history = directory / "history.csv"
     config = directory / "config.json"
     meta = json.loads(config.read_text()) if config.exists() else {}
@@ -113,7 +252,8 @@ def has_valid_run(directory: Path, n_classes: int = len(TARGETS)) -> bool:
 
     Runs trained over epochs must also use the current epoch selection (:data:`EPOCH_SELECTION`);
     older runs chosen by the mean AUC are treated as missing and retrained. Runs without epochs
-    (classical models, ``best_epoch = None``) are always accepted.
+    (classical models, ``best_epoch = None``) are always accepted. Stored recording ids must
+    match the current split (:func:`predictions_match_split`).
     """
     path = directory / "predictions.npz"
     if not path.exists():
@@ -124,10 +264,11 @@ def has_valid_run(directory: Path, n_classes: int = len(TARGETS)) -> bool:
         if meta.get("best_epoch") is not None and meta.get("epoch_selection") != EPOCH_SELECTION:
             return False
     with np.load(path) as stored:
-        return all(
+        shapes_ok = all(
             part in stored and stored[part].ndim == 2 and stored[part].shape[1] == n_classes
             for part in PARTS
         )
+    return shapes_ok and predictions_match_split(directory)
 
 
 def load_seeds(directory: Path, n_classes: int | None = len(TARGETS)) -> dict[int, Run]:

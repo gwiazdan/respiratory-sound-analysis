@@ -17,7 +17,7 @@ import torch
 
 from src.audio import AudioNormalizer
 from src.denoising import enhance_signal, has_audio_dir, load_model, save_processed_audio
-from src.runtime import denoiser_run, variant_key
+from src.runtime import denoiser_run, legacy_variant_key, migrate_variant_folders, variant_key
 
 RAW = "bez odszumiania"  # name of the variant without denoising (notebook tables are Polish)
 DENOISERS = ("wave-u-net", "manner", "cmgan")
@@ -54,6 +54,10 @@ def audio_variants(
     without a limiter). Denoisers use ``denoising_preprocessor`` (defaulting to
     ``preprocessor`` if omitted), matching the runs trained by notebook 05
     (:func:`src.runtime.denoiser_run`); missing ones are skipped with a message.
+
+    A denoiser's key is a digest of its ``best.pt`` (:func:`src.runtime.variant_key`). Results
+    and caches still named with the older size/mtime key are renamed to it on the way
+    (in ``models_dir`` and in ``data/cache`` next to it).
     """
     den_pre = _resolve_denoising_preprocessor(preprocessor, denoising_preprocessor)
     variants: Variants = {RAW: (None, variant_key(None, models_dir, preprocessor))}
@@ -62,7 +66,15 @@ def audio_variants(
         if not (models_dir / run / "best.pt").exists():
             print(f"Pomijam {name!r}: brak models/{run}/best.pt")
             continue
-        variants[name] = (run, variant_key(run, models_dir, den_pre))
+        key = variant_key(run, models_dir, den_pre)
+        renamed = migrate_variant_folders(
+            legacy_variant_key(run, models_dir, den_pre),
+            key,
+            (models_dir, models_dir.parent / "data" / "cache"),
+        )
+        if renamed:
+            print(f"{name}: {len(renamed)} folderów przemianowano na klucz {key}")
+        variants[name] = (run, key)
     return variants
 
 

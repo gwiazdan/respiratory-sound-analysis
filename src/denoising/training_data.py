@@ -104,12 +104,17 @@ def recording_table(
     datasets: Sequence[str] = DATASET_CHOICES,
     split: float = 0.7,
     random_state: int = 42,
+    filesystem_order: bool = False,
 ) -> pd.DataFrame:
     """One row per recording of the pipeline train/test split (by patient).
 
-    Columns: ``wav_path``, ``group`` (:func:`recording_group`), ``source``, ``equipment``,
-    ``part`` (``train`` / ``test``) and the recording-level labels :data:`RECORDING_LABELS`
-    as nullable booleans (``<NA>`` = the dataset does not annotate that class). The same
+    Rows are sorted by dataset, part and ``rel_path`` (the path relative to ``data_dir``), so
+    the order is the same on every machine. ``filesystem_order=True`` keeps the order in which
+    the files were found instead (the order of predictions saved before the sorting was added).
+
+    Columns: ``wav_path``, ``rel_path``, ``group`` (:func:`recording_group`), ``source``,
+    ``equipment``, ``part`` (``train`` / ``test``) and the recording-level labels
+    :data:`RECORDING_LABELS` as nullable booleans (``<NA>`` = the dataset does not annotate that class). The same
     table feeds the classifiers (:func:`src.classification.data.collect_recordings`) and the
     denoisers (:func:`collect_train_recordings`), so both use one split.
     """
@@ -141,7 +146,36 @@ def recording_table(
     table = pd.DataFrame(rows)
     for label in RECORDING_LABELS:
         table[label] = table[label].astype("boolean")
-    return table
+    table.insert(1, "rel_path", [relative_recording_path(p, data_dir) for p in table["wav_path"]])
+    return table if filesystem_order else canonical_order(table, datasets)
+
+
+def canonical_order(table: pd.DataFrame, datasets: Sequence[str] = DATASET_CHOICES) -> pd.DataFrame:
+    """Rows of :func:`recording_table` sorted by dataset, part and ``rel_path``.
+
+    ``rglob`` order depends on the file system, so sorting gives the same rows in the same
+    order on every machine (saved predictions are then portable between computers).
+    """
+    source_rank = {name: i for i, name in enumerate(datasets)}
+    part_rank = {"train": 0, "val": 0, "test": 1}
+    return (
+        table.assign(_source=table["source"].map(source_rank), _part=table["part"].map(part_rank))
+        .sort_values(["_source", "_part", "rel_path"], kind="stable")
+        .drop(columns=["_source", "_part"])
+        .reset_index(drop=True)
+    )
+
+
+def relative_recording_path(wav_path: str | Path, data_dir: Path) -> str:
+    """``wav_path`` relative to ``data_dir`` with ``/`` separators (the same on every machine)."""
+    path = Path(wav_path)
+    for base in (Path(data_dir), Path(data_dir).resolve()):
+        for candidate in (path, path.resolve()):
+            try:
+                return candidate.relative_to(base).as_posix()
+            except ValueError:
+                continue
+    return path.as_posix()
 
 
 def recordings_from_table(table: pd.DataFrame) -> list[Recording]:

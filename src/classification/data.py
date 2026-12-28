@@ -5,8 +5,8 @@ Train and test are the pipeline split by patient
 patient exactly like the denoiser validation set (same ``val_fraction`` and ``seed``), so no
 classifier or denoiser ever sees a test or validation patient while training.
 
-Rows are sorted by ``rel_path`` (the path relative to ``data/``), so they are in the same order
-on every machine. :func:`collect_recordings` also remembers the recording ids of the last split
+Rows are sorted by ``recording_id`` (the file name), so they are in the same order on every
+machine. :func:`collect_recordings` also remembers the recording ids of the last split
 (:func:`active_split`): saved predictions store them and are realigned by them when loaded
 (:mod:`src.classification.evaluation`).
 """
@@ -38,7 +38,7 @@ SPLIT_PARTS = ("train", "val", "test")
 
 @dataclass(frozen=True)
 class SplitIds:
-    """``rel_path`` of the recordings of every part, in table order, and their labels.
+    """``recording_id`` of the recordings of every part, in table order, and their labels.
 
     ``legacy`` holds the orders that predictions saved before the sorting may be in: this
     machine's file-system order and the order Windows (NTFS) gives, reconstructed from the
@@ -71,7 +71,7 @@ def collect_recordings(
 
     ``part`` is ``train`` / ``val`` / ``test``; labels are nullable booleans (``<NA>`` = the
     dataset does not annotate that class, e.g. rhonchi in ICBHI). Rows are sorted by
-    ``rel_path`` within each dataset and part; the split is also remembered for saving and
+    ``recording_id`` within each dataset and part; the split is also remembered for saving and
     loading predictions (:func:`active_split`).
     """
     global _ACTIVE_SPLIT
@@ -92,7 +92,7 @@ def collect_recordings(
 
 def _ids_by_part(table: pd.DataFrame) -> dict[str, np.ndarray]:
     return {
-        part: table.loc[table["part"] == part, "rel_path"].to_numpy(dtype=str)
+        part: table.loc[table["part"] == part, "recording_id"].to_numpy(dtype=str)
         for part in SPLIT_PARTS
     }
 

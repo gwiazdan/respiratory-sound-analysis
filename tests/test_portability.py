@@ -13,7 +13,7 @@ import pytest
 
 from src.classification import data, evaluation
 from src.classification.data import SplitIds
-from src.denoising.training_data import canonical_order, relative_recording_path
+from src.denoising.training_data import canonical_order, recording_id
 from src.runtime import legacy_variant_key, migrate_variant_folders, variant_key
 
 N_VAL, N_TEST = 40, 30
@@ -23,8 +23,8 @@ def _split(legacy_val: np.ndarray, legacy_test: np.ndarray) -> tuple[SplitIds, n
     rng = np.random.default_rng(0)
     current = {
         "train": np.array([], dtype=str),
-        "val": np.array([f"v/{i:03d}.wav" for i in range(N_VAL)]),
-        "test": np.array([f"t/{i:03d}.wav" for i in range(N_TEST)]),
+        "val": np.array([f"v{i:03d}.wav" for i in range(N_VAL)]),
+        "test": np.array([f"t{i:03d}.wav" for i in range(N_TEST)]),
     }
     labels = {
         "train": np.zeros((0, 3), dtype=np.float32),
@@ -56,14 +56,14 @@ def _scores(labels: np.ndarray, seed: int) -> np.ndarray:
 def test_canonical_order_ignores_the_order_files_were_found() -> None:
     table = pd.DataFrame(
         {
-            "rel_path": ["b.wav", "a.wav", "c.wav", "d.wav"],
+            "recording_id": ["b.wav", "a.wav", "c.wav", "d.wav"],
             "source": ["icbhi", "spr", "spr", "icbhi"],
             "part": ["test", "train", "test", "train"],
         }
     )
     shuffled = table.sample(frac=1, random_state=3)
     datasets = ("spr", "icbhi", "hf")
-    assert canonical_order(table, datasets)["rel_path"].tolist() == [
+    assert canonical_order(table, datasets)["recording_id"].tolist() == [
         "a.wav",
         "c.wav",
         "d.wav",
@@ -74,9 +74,9 @@ def test_canonical_order_ignores_the_order_files_were_found() -> None:
     )
 
 
-def test_relative_path_uses_forward_slashes(tmp_path: Path) -> None:
-    wav = tmp_path / "SPRSound" / "train" / "x.wav"
-    assert relative_recording_path(wav, tmp_path) == "SPRSound/train/x.wav"
+def test_recording_id_ignores_the_folder_layout() -> None:
+    assert recording_id("C:\\data\\SPRSound\\Detection\\train_detection_wav\\x_1.wav") == "x_1.wav"
+    assert recording_id("/home/n/data/SPRSound/train2022_wav/x_1.wav") == "x_1.wav"
 
 
 def test_predictions_follow_their_ids(tmp_path: Path, split: SplitIds) -> None:
@@ -84,7 +84,8 @@ def test_predictions_follow_their_ids(tmp_path: Path, split: SplitIds) -> None:
     test = _scores(split.labels["test"], 1)
     evaluation.save_predictions(tmp_path, val=val, test=test)
 
-    # The same file written by a machine with another row order.
+    # The same file written by a machine with another row order and folder layout
+    # (older files stored paths relative to data/ instead of file names).
     perm_val, perm_test = (
         np.random.default_rng(5).permutation(N_VAL),
         np.random.default_rng(6).permutation(N_TEST),
@@ -95,8 +96,8 @@ def test_predictions_follow_their_ids(tmp_path: Path, split: SplitIds) -> None:
         other / "predictions.npz",
         val=val[perm_val],
         test=test[perm_test],
-        val_ids=split.current["val"][perm_val],
-        test_ids=split.current["test"][perm_test],
+        val_ids=np.array([f"SPRSound/a/{x}" for x in split.current["val"][perm_val]]),
+        test_ids=np.array([f"SPRSound\\b\\{x}" for x in split.current["test"][perm_test]]),
     )
     for directory in (tmp_path, other):
         loaded = evaluation.load_predictions(directory)

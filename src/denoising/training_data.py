@@ -18,7 +18,7 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import gcd
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 import pandas as pd
@@ -108,11 +108,12 @@ def recording_table(
 ) -> pd.DataFrame:
     """One row per recording of the pipeline train/test split (by patient).
 
-    Rows are sorted by dataset, part and ``rel_path`` (the path relative to ``data_dir``), so
-    the order is the same on every machine. ``filesystem_order=True`` keeps the order in which
+    Rows are sorted by dataset, part and ``recording_id`` (the file name, unique across the
+    datasets and independent of where a dataset is unpacked), so the order is the same on
+    every machine. ``filesystem_order=True`` keeps the order in which
     the files were found instead (the order of predictions saved before the sorting was added).
 
-    Columns: ``wav_path``, ``rel_path``, ``group`` (:func:`recording_group`), ``source``,
+    Columns: ``wav_path``, ``recording_id``, ``group`` (:func:`recording_group`), ``source``,
     ``equipment``, ``part`` (``train`` / ``test``) and the recording-level labels
     :data:`RECORDING_LABELS` as nullable booleans (``<NA>`` = the dataset does not annotate that class). The same
     table feeds the classifiers (:func:`src.classification.data.collect_recordings`) and the
@@ -146,12 +147,16 @@ def recording_table(
     table = pd.DataFrame(rows)
     for label in RECORDING_LABELS:
         table[label] = table[label].astype("boolean")
-    table.insert(1, "rel_path", [relative_recording_path(p, data_dir) for p in table["wav_path"]])
+    table.insert(1, "recording_id", [recording_id(p) for p in table["wav_path"]])
+    duplicated = table["recording_id"].duplicated(keep=False)
+    if duplicated.any():
+        examples = table.loc[duplicated, "wav_path"].head(4).tolist()
+        raise ValueError(f"recording file names are not unique, e.g. {examples}")
     return table if filesystem_order else canonical_order(table, datasets)
 
 
 def canonical_order(table: pd.DataFrame, datasets: Sequence[str] = DATASET_CHOICES) -> pd.DataFrame:
-    """Rows of :func:`recording_table` sorted by dataset, part and ``rel_path``.
+    """Rows of :func:`recording_table` sorted by dataset, part and ``recording_id``.
 
     ``rglob`` order depends on the file system, so sorting gives the same rows in the same
     order on every machine (saved predictions are then portable between computers).
@@ -160,22 +165,19 @@ def canonical_order(table: pd.DataFrame, datasets: Sequence[str] = DATASET_CHOIC
     part_rank = {"train": 0, "val": 0, "test": 1}
     return (
         table.assign(_source=table["source"].map(source_rank), _part=table["part"].map(part_rank))
-        .sort_values(["_source", "_part", "rel_path"], kind="stable")
+        .sort_values(["_source", "_part", "recording_id"], kind="stable")
         .drop(columns=["_source", "_part"])
         .reset_index(drop=True)
     )
 
 
-def relative_recording_path(wav_path: str | Path, data_dir: Path) -> str:
-    """``wav_path`` relative to ``data_dir`` with ``/`` separators (the same on every machine)."""
-    path = Path(wav_path)
-    for base in (Path(data_dir), Path(data_dir).resolve()):
-        for candidate in (path, path.resolve()):
-            try:
-                return candidate.relative_to(base).as_posix()
-            except ValueError:
-                continue
-    return path.as_posix()
+def recording_id(wav_path: str | Path) -> str:
+    """Identifier of a recording that is the same on every machine: its file name.
+
+    Paths differ between machines (e.g. SPRSound unpacked flat or as the full repository with
+    copies of the files in several folders); the file names are unique across the datasets.
+    """
+    return PurePosixPath(str(wav_path).replace("\\", "/")).name
 
 
 def recordings_from_table(table: pd.DataFrame) -> list[Recording]:

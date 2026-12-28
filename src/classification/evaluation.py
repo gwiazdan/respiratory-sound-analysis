@@ -2,7 +2,7 @@
 
 Every model is trained with several seeds; a *run* is the probabilities of one seed on the
 validation and test recordings (``predictions.npz``), stored next to its training history.
-``predictions.npz`` also stores the ``rel_path`` of every row (``val_ids`` / ``test_ids``), and
+``predictions.npz`` also stores the id (file name) of every row (``val_ids`` / ``test_ids``), and
 loading reorders the rows to the current split, so runs can be copied between machines. Files
 saved before that (no ids) are taken to be in this machine's old file-system order and are
 rewritten with ids the first time they are loaded.
@@ -34,6 +34,7 @@ from sklearn.metrics import roc_auc_score, roc_curve
 
 from src.classification.data import TARGETS, active_split, auc_per_class
 from src.classification.training import EPOCH_SELECTION
+from src.denoising.training_data import recording_id
 from src.runtime import unwrap_compiled
 
 PARTS = ("val", "test")
@@ -101,7 +102,7 @@ def save_run(
 def save_predictions(directory: Path, **parts: np.ndarray) -> None:
     """``predictions.npz`` with the probabilities of every part and the ids of its rows.
 
-    Ids (``<part>_ids``, ``rel_path`` of each recording) come from the split of the last
+    Ids (``<part>_ids``, :func:`src.denoising.training_data.recording_id` of each recording) come from the split of the last
     :func:`src.classification.data.collect_recordings` call.
     """
     directory.mkdir(parents=True, exist_ok=True)
@@ -139,7 +140,9 @@ def load_predictions(directory: Path) -> dict[str, np.ndarray]:
         return {part: arrays[part] for part in PARTS if part in arrays}
     if all(f"{part}_ids" in arrays for part in PARTS if part in arrays):
         return {
-            part: _reorder(arrays[part], arrays[f"{part}_ids"], split.current[part], path, part)
+            part: _reorder(
+                arrays[part], _as_ids(arrays[f"{part}_ids"]), split.current[part], path, part
+            )
             for part in PARTS
             if part in arrays
         }
@@ -178,6 +181,11 @@ def load_predictions(directory: Path) -> dict[str, np.ndarray]:
         )
     save_predictions(directory, **chosen)
     return chosen
+
+
+def _as_ids(stored: np.ndarray) -> np.ndarray:
+    """Stored ids as :func:`src.denoising.training_data.recording_id` (older files: paths)."""
+    return np.array([recording_id(str(value)) for value in stored], dtype=str)
 
 
 def _reorder(

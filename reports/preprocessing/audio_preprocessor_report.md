@@ -8,7 +8,7 @@
 
 ## 1. Problem inżynierski i przesłanki empiryczne z surowych danych ($n = 17\,022$)
 
-Nagrania w połączonym korpusie pochodzą z **sześciu heterogenicznych przetworników** (`AKG C417L`, `WelchAllyn Meditron`, `3M Littmann Classic II SE`, `HF-Type-1`, `3M Littmann 3200`, `Yunting Model II`) o różnych charakterystykach przenoszenia, czułościach toru analogowo-cyfrowego oraz natywnych częstotliwościach próbkowania (`4 / 8 / 10 / 44,1 kHz`). Analiza eksploracyjna (`01–04`) ujawniła cztery fizyczne źródła przesunięcia domenowego (*domain shift*), które uniemożliwiają bezpośrednie podawanie surowych plików `.wav` na wejście modeli:
+Nagrania w połączonym korpusie pochodzą z **sześciu heterogenicznych przetworników** (`AKG C417L Microphone`, `WelchAllyn Meditron Master Elite Stethoscope`, `3M Littmann Classic II SE Stethoscope`, `HF-Type-1 Device`, `3M Littmann 3200 Electronic Stethoscope`, `Yunting Model II Stethoscope`) o różnych charakterystykach przenoszenia, czułościach toru analogowo-cyfrowego oraz natywnych częstotliwościach próbkowania (`4 / 8 / 10 / 44,1 kHz`). Analiza eksploracyjna (`01–04`) ujawniła cztery fizyczne źródła przesunięcia domenowego (*domain shift*), które uniemożliwiają bezpośrednie podawanie surowych plików `.wav` na wejście modeli:
 
 1. **Praktyczna bezstratność przepróbkowania do `4 000 Hz`:** powyżej częstotliwości Nyquista $f_N = 2\,000\text{ Hz}$ we wszystkich 6 urządzeniach (w tym `44,1 kHz` w ICBHI i `8 kHz` w SPRSound) leży medianowo **`≤ 0,01%` całkowitej energii widmowej**.
 2. **34-krotna rozbieżność energii podakustycznej `< 80 Hz`:** udział energii poniżej `80 Hz` (tony serca, artefakty ruchowe, składowa stała DC w `29` nagraniach ICBHI) wynosi od **`2,87%`** w `Yunting Model II` (wbudowany filtr HP) i **`17,45%`** w `3M Littmann 3200`, przez **`60,61%`** w `HF-Type-1`, aż po **`93,40%–98,61%`** w przetwornikach ICBHI.
@@ -132,11 +132,11 @@ Niech $C = \text{ceiling} = 0{,}99$, a nieparzysta szerokość okna wynosi $W = 
 | Przetwornik (`recording_equipment`) | $n$ | Med. RMS surowy | Med. RMS `_nolim` (IQR) | Med. RMS `_env20` (IQR) | Med. CF `_nolim` → `_env20` | P95 / Max `\|x\|` w `_nolim` | Aktywacja `_env20` [%] |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `AKG C417L Microphone` | 646 | `0,1906` | `0,0426` (`0,0148`) | `0,0425` (`0,0134`) | `11,26 → 11,10` | `1,88` / `8,96` | `16,41%` |
-| `3M Littmann Classic II SE` | 87 | `0,0800` | `0,0433` (`0,0139`) | `0,0431` (`0,0138`) | `14,33 → 14,29` | `2,22` / `3,88` | `26,44%` |
-| `WelchAllyn Meditron` | 127 | `0,0802` | `0,0590` (`0,0232`) | `0,0561` (`0,0169`) | `17,99 → 15,20` | `4,98` / `8,97` | `55,91%` |
+| `3M Littmann Classic II SE Stethoscope` | 87 | `0,0800` | `0,0433` (`0,0139`) | `0,0431` (`0,0138`) | `14,33 → 14,29` | `2,22` / `3,88` | `26,44%` |
+| `WelchAllyn Meditron Master Elite Stethoscope` | 127 | `0,0802` | `0,0590` (`0,0232`) | `0,0561` (`0,0169`) | `17,99 → 15,20` | `4,98` / `8,97` | `55,91%` |
 | `HF-Type-1 Device` | 5 261 | `0,0306` | `0,0678` (`0,0463`) | `0,0641` (`0,0365`) | `13,80 → 11,36` | `4,83` / `30,44` | `51,36%` |
-| `3M Littmann 3200` | 4 564 | `0,0170` | `0,0705` (`0,0431`) | `0,0624` (`0,0294`) | `22,93 → 14,39` | `6,00` / `38,98` | `77,56%` |
-| `Yunting Model II` | 6 337 | `0,0123` | `0,0723` (`0,0604`) | `0,0504` (`0,0170`) | `31,17 → 18,47` | `7,93` / `23,67` | `83,08%` |
+| `3M Littmann 3200 Electronic Stethoscope` | 4 564 | `0,0170` | `0,0705` (`0,0431`) | `0,0624` (`0,0294`) | `22,93 → 14,39` | `6,00` / `38,98` | `77,56%` |
+| `Yunting Model II Stethoscope` | 6 337 | `0,0123` | `0,0723` (`0,0604`) | `0,0504` (`0,0170`) | `31,17 → 18,47` | `7,93` / `23,67` | `83,08%` |
 | **Rozpiętość median (max / min)** | — | **`15,55×`** | **`1,70×`** | **`1,51×`** | — | — | **Śr. `68,78%`** |
 
 ### 5.3. Redukcja przesunięcia domenowego i efektu Simpsona (cechy `v6` z `04_merge_datasets.ipynb`, `_nolim`)

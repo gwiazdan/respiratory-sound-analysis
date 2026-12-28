@@ -46,6 +46,28 @@ BAND_ENERGY_COLUMNS: tuple[str, ...] = (
     "energy_pct_gt_2000hz",
 )
 
+EQUIPMENT_FULL_NAMES: dict[str, str] = {
+    "AKGC417L": "AKG C417L Microphone",
+    "LittC2SE": "3M Littmann Classic II SE Stethoscope",
+    "Litt3200": "3M Littmann 3200 Electronic Stethoscope",
+    "Meditron": "WelchAllyn Meditron Master Elite Stethoscope",
+    "HF-Type-1": "HF-Type-1 Device",
+    "Yunting": "Yunting Model II Stethoscope",
+    "trunc": "HF-Type-1 Device",
+    "steth": "3M Littmann 3200 Electronic Stethoscope",
+}
+
+EQUIPMENT_MULTILINE_NAMES: dict[str, str] = {
+    "AKGC417L": "AKG C417L\nMicrophone",
+    "LittC2SE": "3M Littmann Classic\nII SE Stethoscope",
+    "Litt3200": "3M Littmann 3200\nElectronic Stethoscope",
+    "Meditron": "WelchAllyn Meditron\nMaster Elite Stethoscope",
+    "HF-Type-1": "HF-Type-1\nDevice",
+    "Yunting": "Yunting Model II\nStethoscope",
+    "trunc": "HF-Type-1\nDevice",
+    "steth": "3M Littmann 3200\nElectronic Stethoscope",
+}
+
 
 def configure_publication_style(
     preferred_families: tuple[str, ...] = (
@@ -70,11 +92,11 @@ def configure_publication_style(
         rc={
             "font.family": "sans-serif",
             "font.sans-serif": [family, "DejaVu Sans"],
-            "font.size": 11.5,
-            "axes.titlesize": 12.5,
+            "font.size": 12.5,
+            "axes.titlesize": 14.0,
             "axes.titleweight": "semibold",
             "axes.titlepad": 10.0,
-            "axes.labelsize": 13.0,
+            "axes.labelsize": 14.0,
             "axes.labelweight": "medium",
             "axes.labelpad": 8.0,
             "axes.labelcolor": "#0f172a",
@@ -83,17 +105,19 @@ def configure_publication_style(
             "axes.spines.top": False,
             "axes.spines.right": False,
             "axes.unicode_minus": True,
-            "xtick.labelsize": 11.5,
-            "ytick.labelsize": 11.5,
+            "xtick.labelsize": 12.5,
+            "ytick.labelsize": 12.5,
             "xtick.color": "#1e293b",
             "ytick.color": "#1e293b",
             "xtick.major.pad": 5.0,
             "ytick.major.pad": 5.0,
-            "legend.fontsize": 11.0,
-            "legend.title_fontsize": 11.5,
+            "legend.fontsize": 12.0,
+            "legend.title_fontsize": 12.5,
             "legend.frameon": True,
             "legend.framealpha": 0.92,
             "legend.edgecolor": "#cbd5e1",
+            "figure.labelsize": 14.0,
+            "figure.titlesize": 14.5,
             "grid.color": "#cbd5e1",
             "grid.alpha": 0.55,
             "grid.linewidth": 0.65,
@@ -357,7 +381,7 @@ def summarize_numeric(series: pd.Series) -> pd.DataFrame:
         ("Outliery (1,5\u00d7IQR)", f"{n_outliers:,} ({pct_outliers:.2f}%)".replace(",", " ")),
         ("Min", f"{clean.min():.4f}"),
         ("Max", f"{clean.max():.4f}"),
-        ("Skośność (Skewness)", f"{float(stats.skew(clean)):.4f}"),
+        ("Skośność", f"{float(stats.skew(clean)):.4f}"),
         ("Kurtoza (Fisher)", f"{float(stats.kurtosis(clean)):.4f}"),
     ]
     return pd.DataFrame(rows, columns=["Metryka", "Wartość"])
@@ -780,7 +804,7 @@ def target_classification_profile(
             }
         )
 
-    _add_row("Binarne", "Any anomaly (Normal vs Abnormal)", int(any_anom.sum()), n_total)
+    _add_row("Binarne", "Obecność dowolnej patologii", int(any_anom.sum()), n_total)
     for col in label_cols:
         valid = bool_mat[col].dropna()
         n_valid = len(valid)

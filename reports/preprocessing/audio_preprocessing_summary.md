@@ -34,11 +34,11 @@ Pełna specyfikacja matematyczna wraz z dowodem poprawności limitera obwiedniow
 | Przetwornik (`recording_equipment`) | $n$ | Udział | Mediana `< 80 Hz` | Mediana RMS PRZED (IQR) | Mediana RMS PO `_nolim` (IQR) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | `AKG C417L Microphone` (ICBHI) | 646 | 3,80% | 93,40% | 0,1820 (0,1829) | 0,0395 (0,0107) |
-| `3M Littmann Classic II SE` (ICBHI) | 87 | 0,51% | 98,57% | 0,0768 (0,1024) | 0,0383 (0,0086) |
-| `Welch Allyn Meditron` (ICBHI) | 127 | 0,75% | 98,61% | 0,0762 (0,2006) | 0,0505 (0,0145) |
+| `3M Littmann Classic II SE Stethoscope` (ICBHI) | 87 | 0,51% | 98,57% | 0,0768 (0,1024) | 0,0383 (0,0086) |
+| `WelchAllyn Meditron Master Elite Stethoscope` (ICBHI) | 127 | 0,75% | 98,61% | 0,0762 (0,2006) | 0,0505 (0,0145) |
 | `HF-Type-1 Device` (HF_Lung_V1) | 5 261 | 30,91% | 60,61% | 0,0258 (0,0311) | 0,0538 (0,0244) |
-| `3M Littmann 3200` (HF_Lung + ICBHI) | 4 564 | 26,81% | 17,45% | 0,0139 (0,0127) | 0,0560 (0,0247) |
-| `Yunting Model II` (SPRSound) | 6 337 | 37,23% | 2,87% | 0,0078 (0,0097) | 0,0424 (0,0155) |
+| `3M Littmann 3200 Electronic Stethoscope` (HF_Lung_V1 + ICBHI) | 4 564 | 26,81% | 17,45% | 0,0139 (0,0127) | 0,0560 (0,0247) |
+| `Yunting Model II Stethoscope` (SPRSound) | 6 337 | 37,23% | 2,87% | 0,0078 (0,0097) | 0,0424 (0,0155) |
 | **Rozpiętość median ($\max / \min$)** | — | — | **34,4×** | **23,33×** | **1,46×** |
 
 Na profilach gęstości widmowej mocy (PSD) w paśmie `100–400 Hz` rozrzut między urządzeniami (ponad **`30 dB`** na surowym sygnale między `AKG C417L` a `Yunting Model II`) ulega zbieżności po `AudioPreprocessor`, przy zachowaniu struktury widmowej powyżej `400 Hz` (`reports/figures/04_merged/psd_equipment_raw_vs_preprocessed.pdf`, `waveform_mel_before_after.pdf`).
@@ -83,70 +83,74 @@ W notatniku eksperymentalnym [`07b_normalization_wavelets_experiment.ipynb`](../
 
 ---
 
-## 2. Audyt spójności: konfiguracja normalizacji w notatnikach `04–14`
+## 2. Audyt spójności: konfiguracja normalizacji w notatnikach `01–14`
 
-> **Aktualizacja spójności kodu (stan bieżący repozytorium):** W notatnikach `04–14` spójnie wpięto parę kanonicznych fabryk (`USE_PREPROCESSOR = True`): **`default_preprocessor()` (`_nolim`, `target_rms=0,025`, bez limitera)** dla EDA i gałęzi klasyfikatorów bez odszumiania oraz **`denoising_preprocessor()` (`_env20`, `target_rms=0,025`, zero-fazowy limiter obwiedniowy `20 ms` do `0,99`)** dla odszumiaczy (`05–06` oraz gałęzi odszumionych w `08–14`). Poniższa tabela rozróżnia konfigurację w kodzie od statusu przeliczenia fazy końcowej:
+> **Aktualizacja spójności kodu i wyników (2026-12-28):** W całym potoku (`01–14`) spójnie wpięto parę kanonicznych fabryk (`USE_PREPROCESSOR = True`) na końcowym, bezprzeciekowym podziale **`11 610 train / 1 311 val / 4 101 test`** (`17 022` nagrań, z odrzuceniem niezaadnotowanego `HF_Lung_V1_IP`): **`default_preprocessor()` (`_nolim`, `target_rms=0,025`, bez limitera)** dla EDA i gałęzi klasyfikatorów bez odszumiania oraz **`denoising_preprocessor()` (`_env20`, `target_rms=0,025`, zero-fazowy limiter obwiedniowy `20 ms` do `0,99`)** dla odszumiaczy (`05–06` oraz gałęzi odszumionych w `08–14`):
 
 | Etap / Notatnik | Wejściowe próbkowanie | Aktywny preprocesor w kodzie | Dodatkowa normalizacja / cechy | Status przeliczenia |
 | :--- | :---: | :---: | :--- | :---: |
-| **01–04** (EDA) | `4 000 Hz` | **`default_preprocessor()` (`_nolim`)** | Pełna ewaluacja przed vs po na `17 022` nagraniach (`04`, podział `12 921 / 4 101`) | **Przeliczony (2026-12-26)** |
-| **05–06** (odszumiacze: Wave-U-Net, MANNER, CMGAN) | `4 000 Hz` | **`denoising_preprocessor()` (`_env20`)** | Wewnętrzna normalizacja w `enhance()`, generator szumu `min_freq_hz=80` | `MANNER _env20` w trakcie / gotowy; Sekcja 3 poniżej opisuje benchmark historyczny bez preprocesora |
-| **07 / 07b** (klasyczne ML) | `4 000 Hz` | **`default_preprocessor()` (`_nolim`)** + ablacja 6 metod w `07b` | **126 cech** (`71` bazowych + `55` falkowych DWT/WPD `db4`), `StandardScaler + PCA` dla LR/SVM/RF, surowe 126 dla GB | Ablacja `07b` na wariancie `rms0p05_sk0p3`; `07` gotowy do fazy końcowej `_nolim` |
-| **08–09** (`mel-CNN`, `CRNN`) | `4 000 Hz` | **`_nolim`** (raw) + **`_env20`** (odszumione) | Log-Mel (`48` pasm, `f_min=80 Hz`), Z-score per nagranie + `SpecAugment` + ważenie domenowo-grupowe | Wyniki w Rozdz. 4 z przebiegu historycznego (do przeliczenia w fazie końcowej) |
-| **10–12, 14** (`BEATs`, `ATST-Frame`, `OPERA-CT`, `Audio-JEPA`) | `4 000 → 16 000 Hz` | **`_nolim`** (raw) + **`_env20`** (odszumione) | `target_rms=None` (gdy `USE_PREPROCESSOR=True`, brak podwójnego skalowania) + natywne front-endy | Gotowe w kodzie do przebiegów fazy końcowej |
+| **01–04** (EDA) | `4 000 Hz` | **`default_preprocessor()` (`_nolim`)** | Pełna ewaluacja przed vs po na `17 022` nagraniach (`04`, podział `12 921 / 4 101`) | **Przeliczony (2026-12-28)** |
+| **05–06** (odszumiacze: Wave-U-Net, MANNER, CMGAN) | `4 000 Hz` | **`denoising_preprocessor()` (`_env20`)** | Wewnętrzna normalizacja w `enhance()`, generator szumu `min_freq_hz=80 Hz` | **Wytrenowane i zweryfikowane (`best.pt` `_env20` dla wszystkich 3 modeli)** |
+| **07 / 07b** (klasyczne ML) | `4 000 Hz` | **`default_preprocessor()` (`_nolim`)** + ablacja 6 metod w `07b` | **126 cech** (`71` bazowych + `55` falkowych DWT/WPD `db4`), `HeavyTailTransformer + PCA` (LR/SVM) lub pełne 126 cech (RF/GB) | **Przeliczony (`_nolim`, `11 610 / 1 311 / 4 101`)**; ablacja `07b` na `rms0p05_sk0p3` |
+| **08–09** (`mel-CNN`, `CRNN`) | `4 000 Hz` | **`_nolim`** (raw) + **`_env20`** (odszumione) | Log-Mel (`48` pasm, `80–2000 Hz`), Z-score per nagranie + `SpecAugment` + ważenie `dombal_cap30` | **Przeliczone (`_nolim` + 3 odszumiacze `_env20`)** |
+| **10–12, 14** (`BEATs`, `ATST-Frame`, `OPERA-CT`, `Audio-JEPA`) | `4 000 → 16 000 Hz` | **`_nolim`** (raw) + **`_env20`** (odszumione) | `target_rms=None` (brak podwójnego skalowania) + natywne front-endy + ważenie `dombal_cap30` | **Przeliczone (`_nolim` + 3 odszumiacze `_env20`, zestawione w `13`)** |
 
 ---
 
-## 3. Neuronowe odszumianie nagrań (`05_denoising_training` · `06_denoising_evaluation`)
+## 3. Neuronowe odszumianie nagrań (`05_denoising_training` · `06_denoising_evaluation`, wariant `_env20`)
 
 ### 3.1. Protokół danych i brak przecieku
 
-- **Podział:** odszumiacze trenowano wyłącznie na części uczącej klasyfikatora (**`11 866` nagrań**); żaden z `3 793` plików testowych nie był użyty w treningu ani walidacji denoisera. Walidację stanowi **`1 363` nagrań** (`10%` pacjentów / w HF_Lung nagrań), z których wycięto **`512` stałych segmentów po `4 s`**.
-- **Selekcja czystych nagrań (CNN14 / PANNs, próg `≥ 0,5`):** z `11 866` nagrań treningowych odrzucono **`2 636`** zawierających zakłócenia z listy Tzeng i in. (*Speech*, *Music*, *Fire*, *Animal*, *Cat*, *Domestic animals, pets*), pozostawiając **`9 230` nagrań** jako wzorce czyste.
+- **Podział (spójny z klasyfikatorami, bez przecieku testu):** z `12 921` nagrań części treningowej (`17 022` minus `4 101` nagrań testowych) wydzielono grupowo (`90% / 10%`, `seed = 0`, rozłącznie po pacjentach w `ICBHI`/`SPRSound` i po **dniach kalendarzowych `hf:day:YYYY-MM-DD`** w `HF_Lung_V1`) **`11 610` nagrań treningowych** (`7 009` HF\_Lung\_V1 / `102` dni, `611` ICBHI / `80` pacjentów, `3 990` SPRSound / `594` grupy) oraz **`1 311` nagrań walidacyjnych** (`800` HF\_Lung\_V1 / `16` dni, `66` ICBHI / `8` pacjentów, `445` SPRSound / `66` grup), z których wycięto **`512` stałych segmentów po `4 s`**. Żaden z `4 101` plików testowych nie był użyty w treningu ani walidacji odszumiacza.
+- **Preprocesor wejściowy:** wszystkie nagrania (trening, walidacja i inferencja) przechodzą przez kanoniczny **`denoising_preprocessor()` (`pre_hp80_b100-400_rms0p025_f50_env20`)** — `HP 80 Hz`, pasmowa normalizacja `100–400 Hz → 0,025` oraz zero-fazowy limiter obwiedniowy `20 ms` gwarantujący $|x_n| \le 0{,}99$.
+- **Selekcja czystych nagrań (CNN14 / PANNs, próg `≥ 0,5`):** z `11 610` nagrań treningowych odrzucono **`2 591` (`22,3%`)** zawierających zakłócenia z listy Tzeng i in. (*Speech*, *Music*, *Fire*, *Animal*, *Cat*, *Domestic animals, pets*), pozostawiając **`9 019` nagrań** czystych (`4 461` HF\_Lung\_V1, `593` ICBHI, `3 965` SPRSound; **`25 799` segmentów 4-sekundowych**).
 - **Źródła zakłóceń i mieszanie:**
-  - *Szum syntetyczny* (tarcie stetoskopu, otoczenie: szum kolorowy, `50/60 Hz` z harmonicznymi, sygnały monitora `700–1500 Hz`, gwar; artefakty pacjenta: kaszel, głos, stuknięcia) — rozłączne generatory dla treningu i walidacji.
-  - *Korpus MUSAN* (`50%` mowa, `20%` muzyka, `30%` szumy; `222` rozłączne pliki walidacyjne), filtrowany dolnoprzepustowo `500–1500 Hz` (przybliżenie tłumienia głowicy stetoskopu) i górnoprzepustowo `20 Hz`.
+  - *Szum syntetyczny* (tarcie stetoskopu, otoczenie: szum kolorowy, `50/60 Hz` z harmonicznymi, sygnały monitora `700–1500 Hz`, gwar; artefakty pacjenta: kaszel, głos, stuknięcia) — rozłączne generatory dla treningu i walidacji, z dolną granicą pasma szumu wyrównaną do filtru preprocesora **`min_freq_hz = 80 Hz`**.
+  - *Korpus MUSAN* (`50%` mowa, `20%` muzyka, `30%` szumy; `19,95 h` w treningu, **`222` rozłączne pliki walidacyjne** po wykluczeniu `3` plików szumowych oznaczonych przez CNN14 jako dźwięki oddechowe), filtrowany dolnoprzepustowo `500–1500 Hz` (przybliżenie tłumienia głowicy stetoskopu) i górnoprzepustowo **`80 Hz`**.
   - Poziomy SNR: trening `{15, 10, 5, 0} dB`, walidacja `{17,5; 12,5; 7,5; 2,5} dB` (średni wejściowy SI-SDR = **`9,77 dB`**).
 - **Inferencja na pełnych nagraniach (`enhance_signal`):** segmenty `4 s` z zakładką `0,5 s`, liniowe przejście (*cross-fade*), zapis jednorazowy do `.npy` (`4 kHz`, `float16`).
 
-### 3.2. Zestawienie przebiegów treningowych (wartości odczytane z checkpointów `best.pt`)
+### 3.2. Zestawienie przebiegów treningowych (wartości z checkpointów `*_pre_hp80_b100-400_rms0p025_f50_env20/best.pt`)
 
-| Model | Dziedzina | Parametry [M] | Batch | Optymalizator / LR | Epoki (najlepsza) | Udział MUSAN | Czas epoki [min] | SI-SDR synt. [dB] ($\Delta$) | SI-SDR MUSAN [dB] ($\Delta$) |
+| Model | Dziedzina | Parametry [M] | Batch | Optymalizator / LR | Epoki (najlepsza) | Udział MUSAN | Mediana czasu epoki [min] | SI-SDR synt. [dB] ($\Delta$) | SI-SDR MUSAN [dB] ($\Delta$) |
 | :--- | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Wejście zaszumione** | — | — | — | — | — | — | — | 9,77 (—) | 9,77 (—) |
-| **Wave-U-Net** (`models/wave_u_net`) | czasowa | 10,26 | 64 | Adam, `1e-4` | 50 (47) | 50% | **0,75** | 15,64 (+5,87) | 13,90 (+4,13) |
-| **MANNER** (`models/manner`) | czasowa | 24,07 | **8** | Adam + OneCycle, `1e-3` | 50 (49) | 50% | 5,20 | 15,72 (+5,94) | 13,70 (+3,93) |
-| **CMGAN** (`models/cmgan`) | czasowo-częst. (zesp. STFT) | **1,83** | 8 | AdamW, `5e-4` ($\times 0{,}5$ co 1/4) | 50 (40) | **30%** | 10,67 | **18,30 (+8,53)** | **16,39 (+6,62)** |
+| **Wejście zaszumione (`_env20`)** | — | — | — | — | — | — | — | 9,77 (—) | 9,77 (—) |
+| **Wave-U-Net** (`models/wave_u_net_…_env20`) | czasowa | 10,26 | 64 | Adam, `1e-4` | 50 (47) | 50% | **0,28** | 14,64 (+4,87) | 12,42 (+2,65) |
+| **MANNER** (`models/manner_…_env20`) | czasowa | 24,07 | **32** | Adam + OneCycle, `1e-3` | 50 (40) | 50% | 3,38 | 14,44 (+4,67) | 11,70 (+1,93) |
+| **CMGAN** (`models/cmgan_…_env20`) | czasowo-częst. (zesp. STFT) | **1,83** | 8 | AdamW, `5e-4` ($\times 0{,}5$ co 1/4) | 50 (50) | **30%** | 6,41 | **17,03 (+7,26)** | **14,41 (+4,64)** |
 
-> **UWAGA DO WERYFIKACJI W `tekst/preprocessing/08_odszumianie.tex`:** w obecnej wersji `08_odszumianie.tex` (linia 26 i tabela `tab:uczenie_odszumiaczy`, linia 71) podano dla MANNER `Batch = 32` oraz ogólny udział MUSAN `50%` dla wszystkich modeli. Faktyczne checkpointy oceniane w `06_denoising_evaluation.ipynb` i użyte później w klasyfikatorach `08–12` miały: **`MANNER` — `batch = 8`** (wariant `models/manner`) oraz **`CMGAN` — `MUSAN = 30%`**. Warto ujednolicić te dwie liczby w tabeli `tab:uczenie_odszumiaczy`.
+> **UWAGA DO WERYFIKACJI W `tekst/preprocessing/08_odszumianie.tex`:** w aktualnym wariancie `_env20` `MANNER` trenowano już z **`batch = 32`** (zgodnie z przepisem), natomiast **`CMGAN`** nadal ma **`MUSAN = 30%`** (wobec `50%` dla pozostałych). Ponadto należy zaktualizować w `08_odszumianie.tex` liczby SI-SDR oraz podział danych (`11 610 / 1 311`, `2 591` odrzuconych przez CNN14, `9 019` czystych, `min_freq_hz = 80 Hz`) z przebiegu historycznego na powyższe wartości `_env20`.
 
-### 3.3. Jakość odszumiania SI-SDR [dB] w podziale na poziom SNR wejściowego
+### 3.3. Jakość odszumiania SI-SDR [dB] w podziale na poziom SNR wejściowego (`_env20`, `≥ 80 Hz`)
 
 #### A. Szum syntetyczny (512 segmentów walidacyjnych)
 
 | SNR wejściowy | Wejście (przed) | Wave-U-Net po ($\Delta$) | MANNER po ($\Delta$) | CMGAN po ($\Delta$) |
 | :---: | :---: | :---: | :---: | :---: |
-| **2,5 dB** (silny) | 2,50 | 12,42 (+9,92) | 12,00 (+9,50) | **14,24 (+11,74)** |
-| **7,5 dB** | 7,50 | 14,77 (+7,28) | 14,84 (+7,35) | **17,27 (+9,77)** |
-| **12,5 dB** | 12,50 | 17,03 (+4,52) | 17,18 (+4,68) | **19,64 (+7,14)** |
-| **17,5 dB** (słaby) | 17,49 | 18,72 (+1,23) | 19,25 (+1,75) | **22,54 (+5,04)** |
-| **Średnio** | **9,77** | **15,64 (+5,87)** | **15,72 (+5,94)** | **18,30 (+8,53)** |
+| **2,5 dB** (silny) | 2,49 | 10,75 (+8,26) | 10,41 (+7,92) | **12,64 (+10,15)** |
+| **7,5 dB** | 7,50 | 13,60 (+6,10) | 13,63 (+6,14) | **15,66 (+8,16)** |
+| **12,5 dB** | 12,50 | 15,80 (+3,30) | 15,85 (+3,35) | **18,47 (+5,97)** |
+| **17,5 dB** (słaby) | 17,50 | 18,75 (+1,24) | 18,26 (+0,76) | **21,78 (+4,28)** |
+| **Średnio** | **9,77** | **14,61 (+4,84)** | **14,44 (+4,66)** | **17,00 (+7,23)** |
+
+*(Minimalne różnice `±0,03 dB` między tabelą 3.2 z `best.pt` a tabelą 3.3 z ponownej ewaluacji wynikają ze standardowego niedeterminizmu obliczeń `bfloat16` na GPU).*
 
 #### B. Prawdziwe zakłócenia z korpusu MUSAN (512 segmentów walidacyjnych)
 
 | SNR wejściowy | Wejście (przed) | Wave-U-Net po ($\Delta$) | MANNER po ($\Delta$) | CMGAN po ($\Delta$) |
 | :---: | :---: | :---: | :---: | :---: |
-| **2,5 dB** (silny) | 2,49 | 9,64 (+7,16) | 9,54 (+7,05) | **12,02 (+9,54)** |
-| **7,5 dB** | 7,50 | 12,69 (+5,19) | 12,31 (+4,81) | **14,93 (+7,43)** |
-| **12,5 dB** | 12,50 | 15,86 (+3,37) | 15,66 (+3,16) | **18,58 (+6,09)** |
-| **17,5 dB** (słaby) | 17,49 | 17,91 (+0,41) | 17,81 (+0,31) | **20,54 (+3,05)** |
-| **Średnio** | **9,77** | **13,90 (+4,13)** | **13,70 (+3,93)** | **16,39 (+6,62)** |
+| **2,5 dB** (silny) | 2,49 | 7,83 (+5,34) | 7,03 (+4,54) | **9,89 (+7,40)** |
+| **7,5 dB** | 7,50 | 10,81 (+3,31) | 10,20 (+2,70) | **12,60 (+5,11)** |
+| **12,5 dB** | 12,50 | 14,14 (+1,64) | 13,65 (+1,14) | **16,07 (+3,56)** |
+| **17,5 dB** (słaby) | 17,50 | 17,57 (+0,07) | 16,46 (-1,04) | **19,65 (+2,15)** |
+| **Średnio** | **9,77** | **12,44 (+2,66)** | **11,69 (+1,92)** | **14,40 (+4,62)** |
 
 ### 3.4. Zachowanie na prawdziwych nagraniach i kluczowe wnioski
 
-1. **Przewaga dziedziny czasowo-częstotliwościowej (CMGAN):** mimo najmniejszej liczby parametrów (`1,83 M` vs `10,26 M` i `24,07 M`), CMGAN przewyższa modele falowe o **`+2,6 dB`** na szumie syntetycznym i **`+2,5 dB`** na MUSAN w całym zakresie SNR — kosztem najdłuższego treningu (`10,7 min/epokę` wobec `0,75 min` dla Wave-U-Net).
-2. **Trudniejsze uogólnienie na rzeczywiste zakłócenia:** na szumie MUSAN poprawa SI-SDR jest o `1,7–2,0 dB` mniejsza niż na szumie syntetycznym, a przy słabym szumie (`17,5 dB`) Wave-U-Net i MANNER dodają już tylko `+0,3–0,4 dB` (CMGAN nadal `+3,05 dB`). Żaden model nie pogarsza jednak sygnału na żadnym z testowanych poziomów SNR.
-3. **Konserwatywność na prawdziwych nagraniach i ryzyko dla trzeszczeń:** w audycie realnych nagrań treningowych z najczystszych plików usuwane jest jedynie `0,2%–0,3%` energii, a z nagrań odrzuconych przez CNN14 (`Speech`/`Music`) średnio tylko **`5,0%`** (Wave-U-Net), **`4,6%`** (MANNER) i **`1,3%`** (CMGAN). Analiza różnicy spektrogramów prawdziwego nagrania ze szmerami ujawnia ponadto częściowe tłumienie krótkich impulsów w odcinkach z adnotacją trzeszczeń — co tłumaczy, dlaczego wysoki SI-SDR w Rozdziale 3 nie przekłada się wprost na poprawę klasyfikacji w Rozdziale 4 (szczegóły w [`../models/classification_models_summary.md`](../models/classification_models_summary.md)).
+1. **Przewaga dziedziny czasowo-częstotliwościowej (CMGAN):** mimo najmniejszej liczby parametrów (`1,83 M` vs `10,26 M` i `24,07 M`), CMGAN wyraźnie przewyższa modele falowe w całym zakresie SNR — o **`+2,4 dB`** nad Wave-U-Net i **`+2,6 dB`** nad MANNER na szumie syntetycznym oraz o **`+2,0 dB`** / **`+2,7 dB`** na zakłóceniach MUSAN, kosztem najdłuższego treningu (`6,41 min/epokę` wobec `0,28 min` dla Wave-U-Net).
+2. **Wpływ `denoising_preprocessor()` (`_env20`) na skalę SI-SDR:** bezwzględne przyrosty SI-SDR są o ok. `1,0–1,5 dB` niższe niż w przebiegach historycznych sprzed filtracji `HP 80 Hz`, ponieważ usunięcie dominującej energii `< 80 Hz` i ograniczenie szumu do pasma oddechowego (`≥ 80 Hz`) eliminuje łatwe do odseparowania pasmo podakustyczne i przenosi cały problem w trudniejsze pasmo szmerów płucnych (`80–2000 Hz`), przy jednoczesnym uszczelnieniu walidacji `HF_Lung_V1` (podział po dniach kalendarzowych).
+3. **Trudniejsze uogólnienie na rzeczywiste zakłócenia i próg degradacji przy `17,5 dB`:** na szumie MUSAN poprawa SI-SDR jest o `2,2–2,7 dB` mniejsza niż na szumie syntetycznym. Przy słabym szumie (`17,5 dB`) **`MANNER` nieznacznie pogarsza sygnał (`-1,04 dB`)**, `Wave-U-Net` pozostaje praktycznie neutralny (`+0,07 dB`), a jedynie **`CMGAN` utrzymuje wyraźny zysk (`+2,15 dB`)**.
+4. **Konserwatywność na prawdziwych nagraniach i ryzyko dla trzeszczeń:** w audycie realnych nagrań treningowych z najczystszych plików usuwane jest średnio zaledwie **`0,30%` (Wave-U-Net)**, **`0,62%` (MANNER)** i **`0,04%` (CMGAN)** energii, natomiast z 3 nagrań najwyżej ocenionych przez CNN14 jako zakłócone (`Speech`/`Music`) średnio **`2,79%` (Wave-U-Net)**, **`3,92%` (MANNER)** i **`3,29%` (CMGAN)** (przy czym dla nagrania z dominującą muzyką `trunc_2019-06-23-10-32-54-L4_13.wav` wszystkie trzy modele usuwają `< 0,5%` energii, a dla wyraźnej mowy w `trunc_2019-06-13-10-29-25-L4_2.wav` — do `9,58%` w CMGAN). Analiza różnicy spektrogramów prawdziwego nagrania ze szmerami ujawnia ponadto częściowe tłumienie krótkich impulsów w odcinkach z adnotacją trzeszczeń — co tłumaczy, dlaczego wysoki SI-SDR w Rozdziale 3 nie przekłada się wprost na poprawę klasyfikacji w Rozdziale 4 (szczegóły w [`../models/classification_models_summary.md`](../models/classification_models_summary.md)).
 
 ---
 

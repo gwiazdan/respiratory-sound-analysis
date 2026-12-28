@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import platform
+import re
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -21,6 +22,7 @@ import soundfile as sf
 from joblib import Parallel, delayed
 from matplotlib.figure import Figure
 from matplotlib.font_manager import FontProperties
+from matplotlib.text import Text
 from scipy.signal import resample_poly, welch
 from statsmodels.stats.multitest import multipletests
 
@@ -141,6 +143,37 @@ def configure_publication_style(
     return regular, medium, bold, heavy
 
 
+_DECIMAL_POINT = re.compile(r"(?<=\d)\.(?=\d)")
+
+
+def _with_decimal_comma(text: str) -> str:
+    """Replace decimal points with commas; inside ``$...$`` use ``{,}`` to avoid extra spacing."""
+    parts = text.split("$")
+    return "$".join(
+        _DECIMAL_POINT.sub("{,}" if i % 2 else ",", part) for i, part in enumerate(parts)
+    )
+
+
+def apply_decimal_comma(fig: Figure) -> None:
+    """Switch all numbers drawn on the figure (ticks, annotations, legends) to Polish notation."""
+
+    def localise(formatter: Any) -> None:
+        original = formatter.format_ticks
+
+        def format_ticks(values: Any) -> list[str]:
+            return [_with_decimal_comma(label) for label in original(values)]
+
+        formatter.format_ticks = format_ticks
+
+    for ax in fig.axes:
+        for axis in (ax.xaxis, ax.yaxis):
+            localise(axis.get_major_formatter())
+            localise(axis.get_minor_formatter())
+    for artist in fig.findobj(Text):
+        if isinstance(artist, Text) and _DECIMAL_POINT.search(artist.get_text()):
+            artist.set_text(_with_decimal_comma(artist.get_text()))
+
+
 def save_figure(
     fig: Figure,
     dataset_slug: str,
@@ -149,12 +182,15 @@ def save_figure(
 ) -> Path:
     """Save a matplotlib figure as a vector PDF in ``reports/figures/<dataset_slug>/``.
 
+    Numbers are written with a decimal comma, as in the Polish text of the thesis.
+
     Always call this before ``plt.show()`` when inline figures are auto-closed.
     """
     out_dir = REPORTS_FIGURES_DIR / dataset_slug
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = filename[:-4] if filename.lower().endswith(".pdf") else filename
     out_path = out_dir / f"{stem}.pdf"
+    apply_decimal_comma(fig)
     fig.savefig(
         out_path,
         format="pdf",

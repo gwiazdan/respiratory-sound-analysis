@@ -60,7 +60,7 @@ respiratory-sound-analysis/
 │   ├── 05_denoising_training.ipynb     # Training Wave-U-Net, MANNER, and CMGAN denoisers
 │   ├── 06_denoising_evaluation.ipynb   # SI-SDR evaluation (synthetic + MUSAN) & real-audio audit
 │   ├── 07_classical_classification.ipynb              # LR, SVM, RF, HistGB on 126 acoustic+wavelet features
-│   ├── 07b_normalization_wavelets_experiment.ipynb    # Ablation of 6 loudness normalizers & DWT/WPD wavelets
+│   ├── 07b_normalization_wavelets_experiment.ipynb    # Archived ablation (older preprocessor): 6 loudness normalizers & DWT/WPD wavelets
 │   ├── 08_mel_cnn_classification.ipynb # 2D log-Mel CNN with per-class attention pooling
 │   ├── 09_crnn_classification.ipynb    # mel-CNN + BiLSTM sequence model
 │   ├── 10_beats_classification.ipynb   # BEATs (AudioSet-2M SSL) frozen & fine-tuned

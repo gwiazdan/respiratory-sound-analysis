@@ -5,8 +5,8 @@ Pretraining and Benchmarking", NeurIPS Datasets and Benchmarks, arXiv:2406.16148
 HTS-AT (hierarchical Swin transformer, 31M parameters) pretrained contrastively on about 400 h
 of **respiratory** audio - coughs, breathing and exhalation from COVID-19 Sounds, UK COVID-19
 and COUGHVID, and lung sounds from ICBHI and HF Lung - instead of AudioSet. The question of
-notebook 12 is whether in-domain pretraining closes the crackle gap between the AudioSet
-transformers (BEATs, ATST-Frame) and the mel-CNN.
+notebook 12 is whether in-domain pretraining gives better features for adventitious sounds
+than general AudioSet pretraining (BEATs, ATST-Frame).
 
 The front end follows OPERA's ``pre_process_audio_mel_t``: 16 kHz, 64-band mel spectrogram
 (50-8000 Hz, 1024-point window, 32 ms hop), dB with an 80 dB floor, min-max scaled to [0, 1]

@@ -7,10 +7,10 @@ Clip-level and Frame-level Tasks", IEEE/ACM TASLP, arXiv:2306.04186) is pretrain
 **all 64 bands x 4 frames** and encodes them with a 12-layer transformer (85M parameters):
 one 768-d vector every **40 ms**, four times denser than BEATs (160 ms, notebook 10). The
 question of notebook 11 is whether this finer time resolution helps with crackles - short
-(a few ms) explosive sounds - where BEATs loses to the mel-CNN.
+(a few ms) explosive sounds, the class with the lowest AUC in the earlier notebooks.
 
-Only the frozen mode is used: fine-tuning BEATs gave no gain over the frozen model in
-notebook 10. Frame vectors are extracted once (:func:`extract_features` from
+Only the frozen mode is used, so ATST-Frame is compared with the frozen BEATs; fine-tuning
+it was not tested. Frame vectors are extracted once (:func:`extract_features` from
 :mod:`src.classification.frozen`) and the same pooling head is trained on them
 (:func:`src.classification.frozen.train_head` with ``frame_seconds=0.04``), so the two
 transformers differ only in the encoder.
